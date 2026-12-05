@@ -49,6 +49,9 @@ struct SecurityPolicyTests {
         copyTimeline()
         captureNotices()
         declaredMarkers()
+        guardedAutoCopy()
+        warningHUDModel()
+        captureQuarantine()
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -986,7 +989,12 @@ struct SecurityPolicyTests {
         expect(line(nil).contains("Not sent yet"), "before the request it says not sent yet")
         let late = line("Gemini", error: true)
         expect(late.contains("delivery unknown") && !late.contains("Not sent") && !late.contains("received"), "an error after the request started says delivery unknown")
-        expect(source.contains("selection stays on your clipboard"), "the banner says the selection stays on the clipboard")
+        expect(source.contains("selection stays on your clipboard"), "the translate banner says the selection stays on the clipboard")
+        let polishSource = CaptureNotice.source(appName: "Notes", replacesClipboard: true)
+        expect(!polishSource.contains("selection stays") && polishSource.contains("polished text") && polishSource.contains("unless you copy something else"),
+               "the polish banner does not promise the selection stays: the result is copied over it unless something else was copied")
+        expect(CaptureNotice.resultNotCopied.contains("not copied") && CaptureNotice.resultNotCopied.contains("Copy"),
+               "the skipped auto-copy says the result was not copied and how to copy it")
         expect(source.contains("source not verified") && !source.lowercased().contains("verified by"), "source line makes no provenance claim")
         expect(CaptureNotice.noChange.contains("late copy") && CaptureNotice.noChange.contains("nothing was sent"), "no-change notice warns about late clipboard writes")
         expect(CopyUncertainty.focusUnavailable.userMessage.contains("Nothing was sent"), "unavailable focus says nothing was sent")
@@ -1015,5 +1023,68 @@ struct SecurityPolicyTests {
         pasteboard.clearContents()
         ClipboardGuard.writeProtected("Kept result.", to: pasteboard)
         expect(ClipboardGuard.containsSensitiveMarker(pasteboard) && ClipboardGuard.mayRestore(ClipboardGuard.snapshot(of: pasteboard)), "Glossa's own protected result is seen but may be restored")
+    }
+
+    // MARK: - Automatic clipboard writes must not overwrite a newer copy
+
+    static func guardedAutoCopy() {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.glossa.tests.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        pasteboard.setString("selection", forType: .string)
+        let baseline = pasteboard.changeCount
+        expect(ClipboardGuard.writeProtectedIfUnchanged("Result one.", to: pasteboard, since: baseline)
+               && pasteboard.string(forType: .string) == "Result one.", "an untouched clipboard takes the result")
+        pasteboard.clearContents()
+        pasteboard.setString("another app's newer copy", forType: .string)
+        let written = ClipboardGuard.writeProtectedIfUnchanged("Result two.", to: pasteboard, since: baseline)
+        expect(!written && pasteboard.string(forType: .string) == "another app's newer copy", "a newer write during the request is never overwritten")
+        let before = pasteboard.changeCount
+        expect(!ClipboardGuard.writeProtectedIfUnchanged("Result three.", to: pasteboard, since: nil)
+               && pasteboard.changeCount == before, "an unknown baseline fails closed")
+        expect(ClipboardGuard.isUnchanged(pasteboard, since: before) && !ClipboardGuard.isUnchanged(pasteboard, since: before - 1)
+               && !ClipboardGuard.isUnchanged(pasteboard, since: nil), "the unchanged check compares the change count")
+    }
+
+    // MARK: - Warning window state (persistent warnings must survive later events)
+
+    static func warningHUDModel() {
+        var hud = WarningHUDModel()
+        hud.show("Passing error", persistent: false)
+        expect(hud.text == "Passing error" && !hud.isPersistent, "a transient message alone stays transient")
+        hud.show("Clipboard may hold your selection.", persistent: true)
+        expect(hud.isPersistent && hud.text == "Clipboard may hold your selection.", "a persistent warning replaces a passing message")
+        expect(hud.keepsWarning, "a persistent warning is kept when a new capture or overlay starts")
+        hud.show("Request failed.", persistent: false)
+        expect(hud.isPersistent && hud.text.contains("Clipboard may hold your selection.") && hud.text.contains("Request failed."),
+               "a transient message never drops a persistent warning: both stay")
+        hud.show("Clipboard may hold your selection.", persistent: true)
+        expect(hud.text.components(separatedBy: "Clipboard may hold your selection.").count == 2, "the same warning is not repeated")
+        for i in 1...5 { hud.show("Warning \(i)", persistent: true) }
+        expect(hud.text.contains("Warning 5") && hud.text.contains("Warning 3") && !hud.text.contains("Warning 2") && !hud.text.contains("Clipboard may hold"),
+               "only the latest few warnings are kept")
+        expect(hud.height > WarningHUDModel.height(for: "x", persistent: true), "more text makes a taller window so none is cut off")
+        expect(WarningHUDModel.height(for: String(repeating: "word ", count: 400), persistent: true) <= WarningHUDModel.maxHeight, "the window height is capped")
+        hud.hide()
+        expect(hud.text.isEmpty && !hud.isPersistent && !hud.keepsWarning, "an explicit dismiss clears everything")
+        hud.show("Passing error", persistent: false)
+        expect(!hud.keepsWarning, "a passing message does not block a new overlay")
+    }
+
+    // MARK: - Late copy after a cancel must not be taken for a later capture
+
+    static func captureQuarantine() {
+        var q = CaptureQuarantine(windowSeconds: 3)
+        expect(!q.isActive(at: 100), "no quarantine before anything was cancelled")
+        q.recordUnresolvedCopy(at: 100)
+        expect(q.isActive(at: 101) && q.isActive(at: 102.9), "a new capture is held back while the old copy may still land")
+        expect(!q.isActive(at: 103), "the hold ends after the window")
+        q.recordUnresolvedCopy(at: 200)
+        q.clear()
+        expect(!q.isActive(at: 201), "a copy that did land ends the hold")
+        q.recordUnresolvedCopy(at: 300)
+        q.recordUnresolvedCopy(at: 301)
+        expect(q.isActive(at: 303.5) && !q.isActive(at: 304), "a later unresolved copy restarts the window")
+        expect(CaptureNotice.captureHeldBack.contains("Nothing was copied") && CaptureNotice.captureHeldBack.contains("again"), "the hold says nothing was copied and to retry")
     }
 }

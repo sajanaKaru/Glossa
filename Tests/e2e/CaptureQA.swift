@@ -93,10 +93,13 @@ struct CaptureQA {
         let vm = PopoverViewModel()
         let presenter = Presenter()
         let hud = FakeHUD()
+        final class Clock { var seconds = 1000.0 }
+        let clock = Clock()
         let controller: ShortcutController
         init() {
             presenter.hud = hud
-            controller = ShortcutController(viewModel: vm, presenter: presenter)
+            let clock = self.clock
+            controller = ShortcutController(viewModel: vm, presenter: presenter, now: { clock.seconds })
         }
         func begin(_ mode: ActionTriggerMode, tag: String) {
             AIProvider.current = .gemini
@@ -460,6 +463,87 @@ struct CaptureQA {
             endpoint("18765/slow/2"); second(failedFirst); spin(0.4)
             check(note(failedFirst).contains("started") && !note(failedFirst).contains("delivery unknown") && !note(failedFirst).contains("received"), "\(order): an old error does not mark the new request failed: \(note(failedFirst))")
             failedFirst.cleanup()
+        }
+
+
+        // Automatic result copy: the private board stands in for the general clipboard (prepare.sh redirects it)
+        func polishRun(tag: String, foreignWriteAfter: Double? = nil) -> Run {
+            let r = Run()
+            QAConfig.board.clearContents()
+            QAConfig.board.setString("clipboard before polish", forType: .string)
+            r.env.appCopies("can u review teh PR")
+            AIProvider.current = .gemini
+            QAConfig.endpoint = URL(string: "http://127.0.0.1:18765/\(tag)")
+            r.controller.beginCopy(env: r.env, mode: .rewrite, appName: "Test", anchor: .zero, isTrusted: true)
+            wait { r.outcome != nil }
+            if let delay = foreignWriteAfter {
+                spin(delay)
+                check(r.vm.isPolishing, "foreign write: the request is still in flight")
+                QAConfig.board.clearContents()
+                QAConfig.board.setString("another app's newer copy", forType: .string)
+            }
+            settle(r.vm)
+            return r
+        }
+        do {
+            let r = polishRun(tag: "echo/cap-ok-polish-board")
+            check(QAConfig.board.string(forType: .string) == "POLISHED RESULT." && r.vm.polishedCopied && r.vm.polishClipboardNotice.isEmpty,
+                  "untouched clipboard: the polished result is copied automatically")
+            check(r.vm.requestLifecycleNote.contains("polished text replaces") && !r.vm.requestLifecycleNote.contains("selection stays"),
+                  "polish banner does not promise the selection stays: \(r.vm.requestLifecycleNote)")
+            r.finish()
+        }
+        do {
+            let r = polishRun(tag: "slow/2", foreignWriteAfter: 0.4)
+            check(QAConfig.board.string(forType: .string) == "another app's newer copy", "a newer copy made during the request is not overwritten: \(String(describing: QAConfig.board.string(forType: .string)))")
+            check(!r.vm.polishedOutputText.isEmpty && !r.vm.polishedCopied && !r.vm.polishedAutoCopiedToast, "the result is shown but not marked copied")
+            check(r.vm.polishClipboardNotice == CaptureNotice.resultNotCopied, "the user is told the result was not copied")
+            r.vm.copyPolishedText()
+            check(QAConfig.board.string(forType: .string) == r.vm.polishedOutputText, "the Copy button still copies on request")
+            r.finish()
+        }
+        // Headless replacement fallback: the same rule, and no false "copied" claim
+        do {
+            QAConfig.board.clearContents()
+            QAConfig.board.setString("before", forType: .string)
+            let baseline = QAConfig.board.changeCount
+            var outcome: InPlaceReplacementOutcome?
+            InPlaceTextReplacer.replaceSelectedText(with: "Fallback result.", target: nil, clipboardBaseline: baseline) { outcome = $0 }
+            check(outcome == .targetChanged && QAConfig.board.string(forType: .string) == "Fallback result.", "fallback: an untouched clipboard keeps the result")
+            QAConfig.board.clearContents()
+            QAConfig.board.setString("newer foreign copy", forType: .string)
+            outcome = nil
+            InPlaceTextReplacer.replaceSelectedText(with: "Fallback result.", target: nil, clipboardBaseline: baseline) { outcome = $0 }
+            check(outcome == .clipboardChanged && QAConfig.board.string(forType: .string) == "newer foreign copy", "fallback: a newer copy is not overwritten and the outcome says so")
+            outcome = nil
+            InPlaceTextReplacer.replaceSelectedText(with: "Fallback result.", target: nil, clipboardBaseline: nil) { outcome = $0 }
+            check(outcome == .clipboardChanged && QAConfig.board.string(forType: .string) == "newer foreign copy", "fallback: an unknown baseline fails closed")
+        }
+        // A cancelled ⌘C may still land: the next capture is refused for a short window instead of risking the late text
+        do {
+            let r = Run()
+            r.env.put("earlier clipboard")
+            r.env.appCopies("late text", at: 400)
+            r.begin(.translate, tag: "cap-none-quarantine-1")
+            spin(0.05)
+            check(r.controller.cancelCapture(), "quarantine: first capture cancelled while the copy is pending")
+            let postedBefore = r.env.posted
+            r.presenter.warnings.removeAll(); r.presenter.persistentFlags.removeAll()
+            r.clock.seconds += 1
+            r.env.copyAfterMs = nil
+            r.begin(.translate, tag: "cap-none-quarantine-2")
+            spin(0.2)
+            check(r.env.posted == postedBefore && !r.controller.isCapturing, "quarantine: no second ⌘C is sent inside the window")
+            check(r.presenter.warnings.contains(CaptureNotice.captureHeldBack) && r.hud.persistent && r.outcome == .warning(CaptureNotice.captureHeldBack),
+                  "quarantine: a persistent warning says to wait and retry: \(r.presenter.warnings)")
+            check(!r.vm.isLoading && r.vm.requestSentTo == nil && r.vm.inputText.isEmpty, "quarantine: nothing was sent")
+            r.clock.seconds += 5
+            r.env.appCopies("fresh text", at: 20)
+            r.begin(.translate, tag: "cap-ok-quarantine-after")
+            wait { r.outcome != nil }
+            check(r.env.posted == postedBefore + 1 && r.outcome == .started(text: "fresh text"), "quarantine: after the window a new capture works: \(String(describing: r.outcome))")
+            settle(r.vm)
+            r.finish()
         }
 
         print("SUMMARY \(total - fails)/\(total)")

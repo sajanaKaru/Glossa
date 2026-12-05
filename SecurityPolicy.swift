@@ -407,7 +407,20 @@ final class CopySession {
 enum CaptureNotice {
     /// Added when a copy was sent but its text was not used: the clipboard may hold the selection or another app's data.
     static let clipboardAfterRejectedCopy = "Glossa did not change your clipboard, which may hold the selected text; clear it yourself if that text is sensitive."
-    static func source(appName: String) -> String { "Copied with ⌘C from \(appName) · source not verified · selection stays on your clipboard" }
+    /// `replacesClipboard` is true for polish, which copies its result over the selection when the reply arrives.
+    static func source(appName: String, replacesClipboard: Bool = false) -> String {
+        let clipboard = replacesClipboard
+            ? "polished text replaces the selection on your clipboard unless you copy something else first"
+            : "selection stays on your clipboard"
+        return "Copied with ⌘C from \(appName) · source not verified · \(clipboard)"
+    }
+
+    /// Shown when the polished result was not copied because the clipboard changed while the request ran.
+    static let resultNotCopied = "Clipboard changed while polishing, so the result was not copied. Press Copy to copy it."
+    /// Shown instead of a new capture while an earlier ⌘C may still land on the clipboard.
+    static let captureHeldBack = "Nothing was copied. An earlier copy may still land on your clipboard, so a new capture could pick up the wrong text. Wait a moment and press the shortcut again."
+    /// Headless polish: the clipboard was left alone because another app changed it during the request.
+    static let replacementSkippedClipboardChanged = "Clipboard changed while polishing, so the polished text was not copied. Check whether your text was replaced; if not, select it and polish again."
 
     /// Where the request stands. "Started" is not "delivered": the app only knows it began the network request.
     enum RequestState: Equatable {
@@ -508,11 +521,82 @@ enum ClipboardGuard {
         return pasteboard.changeCount
     }
 
+    /// True only when the clipboard has not changed since `changeCount` was read. A nil baseline is never unchanged.
+    /// This is a check, not a lock: another app can still write between the check and the write.
+    static func isUnchanged(_ pasteboard: NSPasteboard, since changeCount: Int?) -> Bool {
+        guard let changeCount else { return false }
+        return pasteboard.changeCount == changeCount
+    }
+
+    /// Automatic result copy: writes only if the clipboard is still as it was when the request began, so a
+    /// copy another app made meanwhile is not overwritten. Returns whether it wrote.
+    @discardableResult
+    static func writeProtectedIfUnchanged(_ text: String, to pasteboard: NSPasteboard, since changeCount: Int?) -> Bool {
+        guard isUnchanged(pasteboard, since: changeCount) else { return false }
+        writeProtected(text, to: pasteboard)
+        return true
+    }
+
     /// Restores `items` only if nothing else has written to the pasteboard since `changeCount`.
     static func restore(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard, ifChangeCountIs changeCount: Int) {
         guard pasteboard.changeCount == changeCount else { return }
         restore(items, to: pasteboard)
     }
+}
+
+// MARK: - Warning window state
+
+/// What the warning window shows. A persistent warning (clipboard advice) is never dropped by a later passing
+/// message, a new capture or the selection overlay: new text is added below it, and only an explicit dismiss clears it.
+struct WarningHUDModel {
+    static let maxEntries = 3
+    static let maxHeight: CGFloat = 300
+    private(set) var entries: [String] = []
+    private(set) var isPersistent = false
+
+    var text: String { entries.joined(separator: "\n") }
+    /// True while a persistent warning is up: the next capture or overlay must leave it in place.
+    var keepsWarning: Bool { isPersistent }
+    var height: CGFloat { Self.height(for: text, persistent: isPersistent) }
+
+    mutating func show(_ message: String, persistent: Bool) {
+        if persistent || isPersistent {
+            if !isPersistent { entries = [] }
+            entries.removeAll { $0 == message }
+            entries.append(message)
+            entries = Array(entries.suffix(Self.maxEntries))
+            isPersistent = true
+        } else {
+            entries = [message]
+        }
+    }
+
+    mutating func hide() {
+        entries = []
+        isPersistent = false
+    }
+
+    /// About 50 characters fit on a line of the 390 pt window; each line takes about 15 pt.
+    static func height(for text: String, persistent: Bool) -> CGFloat {
+        guard persistent else { return 54 }
+        let lines = text.components(separatedBy: "\n").reduce(0) { $0 + max(1, ($1.count + 49) / 50) }
+        return min(max(CGFloat(lines) * 15 + 24, 54), maxHeight)
+    }
+}
+
+// MARK: - Late copy after a cancelled capture
+
+/// A cancelled or unanswered ⌘C can still land later, with no time limit. For a short window after one, a new
+/// capture is refused rather than risk taking the late text for its own. This narrows the risk; it cannot remove it.
+struct CaptureQuarantine {
+    let windowSeconds: Double
+    private var until: Double?
+
+    init(windowSeconds: Double = 3) { self.windowSeconds = windowSeconds }
+
+    mutating func recordUnresolvedCopy(at now: Double) { until = now + windowSeconds }
+    mutating func clear() { until = nil }
+    func isActive(at now: Double) -> Bool { until.map { now < $0 } ?? false }
 }
 
 // MARK: - Stream completeness

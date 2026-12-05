@@ -147,12 +147,14 @@ final class SelectionOverlayController {
         errorHUDPanel?.isVisible ?? false
     }
 
-    /// A warning that has no timer and stays until Esc, its close button, or the next capture.
+    /// A warning that has no timer and stays until Esc or its close button. A new capture, the overlay and later
+    /// messages do not remove it; they are added below it.
     private(set) var isPersistentWarningVisible = false
+    private var hudModel = WarningHUDModel()
 
     // MARK: - Overlay Management
     func showOverlay(at rect: NSRect) {
-        hideErrorHUD()
+        if !hudModel.keepsWarning { hideErrorHUD() }
 
         // Ensure minimum dimensions and slight padding for aesthetics
         let paddedRect = NSRect(
@@ -183,6 +185,8 @@ final class SelectionOverlayController {
         hideOverlay()
         errorDismissWorkItem?.cancel()
         errorDismissWorkItem = nil
+        hudModel.show(message, persistent: persistent)
+        let persistent = hudModel.keepsWarning
         isPersistentWarningVisible = persistent
 
         if errorHUDPanel == nil {
@@ -190,8 +194,8 @@ final class SelectionOverlayController {
         }
 
         let hudView = TransientErrorHUDView(
-            message: message,
-            maxLines: persistent ? 6 : 2,
+            message: hudModel.text,
+            maxLines: persistent ? 24 : 2,
             onDismiss: { [weak self] in
                 self?.hideErrorHUD()
             }
@@ -201,7 +205,7 @@ final class SelectionOverlayController {
         hudPanel.contentView = NSHostingView(rootView: hudView)
 
         // Compute positioning anchored near the selection
-        let hudSize = NSSize(width: 390, height: persistent ? 120 : 54)
+        let hudSize = NSSize(width: 390, height: hudModel.height)
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(targetRect) }) ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let margin: CGFloat = 8
@@ -235,6 +239,7 @@ final class SelectionOverlayController {
         errorDismissWorkItem?.cancel()
         errorDismissWorkItem = nil
         isPersistentWarningVisible = false
+        hudModel.hide()
         errorHUDPanel?.orderOut(nil)
         errorHUDPanel = nil
     }

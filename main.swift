@@ -183,16 +183,34 @@ final class ShortcutController {
     private(set) var lastOutcome: Outcome?
     private(set) var lastCancelCleanup: CancelCleanup?
     private var anchor = NSRect.zero
+    private var quarantine = CaptureQuarantine()
+    private let now: () -> Double
     var isCapturing: Bool { session?.isActive ?? false }
 
-    init(viewModel: PopoverViewModel, presenter: ShortcutPresenter) {
+    init(viewModel: PopoverViewModel, presenter: ShortcutPresenter, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         self.viewModel = viewModel
         self.presenter = presenter
+        self.now = now
+    }
+
+    private func noteCancel(_ cleanup: CancelCleanup) {
+        if cleanup == .mayStillArrive { quarantine.recordUnresolvedCopy(at: now()) }
     }
 
     func beginCopy(env: CopyEnvironment, mode: ActionTriggerMode, appName: String, anchor: NSRect, isTrusted: Bool) {
-        if let cleanup = session?.cancel(), let message = cleanup.userMessage {
-            presenter?.showWarning(message, near: self.anchor, persistent: true)
+        if let cleanup = session?.cancel() {
+            noteCancel(cleanup)
+            if let message = cleanup.userMessage {
+                presenter?.showWarning(message, near: self.anchor, persistent: true)
+            }
+        }
+        // An earlier ⌘C that has not landed yet could be taken for this capture's copy: send none for now
+        if quarantine.isActive(at: now()) {
+            self.anchor = anchor
+            lastCancelCleanup = nil
+            lastOutcome = .warning(CaptureNotice.captureHeldBack)
+            presenter?.showWarning(CaptureNotice.captureHeldBack, near: anchor, persistent: true)
+            return
         }
         lastOutcome = nil
         lastCancelCleanup = nil
@@ -215,6 +233,7 @@ final class ShortcutController {
         guard let session, session.isActive else { return false }
         let cleanup = session.cancel()
         self.session = nil
+        noteCancel(cleanup)
         lastCancelCleanup = cleanup
         if let message = cleanup.userMessage {
             presenter?.showWarning(message, near: anchor, persistent: true)
@@ -227,7 +246,7 @@ final class ShortcutController {
         case .text(let text):
             viewModel.isManualInputMode = false
             viewModel.inputText = text
-            viewModel.selectionSourceNote = CaptureNotice.source(appName: appName)
+            viewModel.selectionSourceNote = CaptureNotice.source(appName: appName, replacesClipboard: mode == .rewrite)
             presenter?.showSelectionPanel(near: anchor)
             if mode == .rewrite {
                 viewModel.runProfessionalPolishAndCopy()
@@ -238,6 +257,7 @@ final class ShortcutController {
         case .noSelection:
             openManual(notice: nil, anchor: anchor)
         case .noChange:
+            if copySent { quarantine.recordUnresolvedCopy(at: now()) }
             openManual(notice: CaptureNotice.noChange, anchor: anchor)
         case .uncertain(.focusUnavailable):
             openManual(notice: CopyUncertainty.focusUnavailable.userMessage, anchor: anchor)
@@ -748,6 +768,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updatePopoverSize()
             }
             .store(in: &cancellables)
+
+        viewModel.$polishClipboardNotice
+            .sink { [weak self] _ in
+                self?.updatePopoverSize()
+            }
+            .store(in: &cancellables)
     }
 
     private func updatePopoverSize() {
@@ -784,8 +810,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        // A new capture replaces an earlier persistent clipboard warning
-        SelectionOverlayController.shared.hideErrorHUD()
+        // A persistent clipboard warning stays until the user dismisses it; a new capture does not remove it
 
         // 1. Check Accessibility permissions and prompt system dialog if not trusted
         let isTrusted = AXIsProcessTrusted()
@@ -870,7 +895,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.headlessTarget = nil
             self.headlessTargetBounds = nil
 
-            InPlaceTextReplacer.replaceSelectedText(with: polishedText, target: target) { outcome in
+            InPlaceTextReplacer.replaceSelectedText(with: polishedText, target: target, clipboardBaseline: self.viewModel.polishClipboardBaseline) { outcome in
                 let message: String
                 switch outcome {
                 case .success:
@@ -883,6 +908,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     message = "Couldn't confirm the replacement. Polished text is on the clipboard."
                 case .failed:
                     message = "Could not replace text. Polished text copied to clipboard."
+                case .clipboardChanged:
+                    message = CaptureNotice.replacementSkippedClipboardChanged
                 }
                 SelectionOverlayController.shared.showErrorHUD(message: message, near: targetBounds)
             }
@@ -1200,6 +1227,8 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var polishedOutputText: String = ""
     @Published var polishedAutoCopiedToast: Bool = false
     @Published var polishedCopied: Bool = false
+    /// Set when the automatic copy was skipped because the clipboard changed during the request.
+    @Published var polishClipboardNotice: String = ""
     @Published var polishErrorMessage: String = ""
     @Published var activeTriggerMode: ActionTriggerMode = .translate
     /// Set when the text came from a simulated copy, for example "Copied with ⌘C from Safari · source not verified".
@@ -1224,6 +1253,10 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         )
     }
     var copiesPolishResultAutomatically: Bool = true
+    /// Clipboard change count when the polish request started. An automatic copy of the result, or the clipboard
+    /// fallback of an in-place replacement, is made only if the count is still this: a copy made by another app
+    /// while the request ran is not overwritten. A check, not a lock: a write between check and copy is not caught.
+    private(set) var polishClipboardBaseline: Int?
 
     // Backward compatibility aliases
     var isTranslating: Bool {
@@ -1378,6 +1411,8 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         polishedOutputText = ""
         polishedAutoCopiedToast = false
         polishedCopied = false
+        polishClipboardNotice = ""
+        polishClipboardBaseline = nil
         polishErrorMessage = ""
         activeTriggerMode = .translate
         selectionSourceNote = ""
@@ -1597,7 +1632,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         polishErrorMessage = ""
         polishedOutputText = ""
         polishedCopied = false
+        polishClipboardNotice = ""
         polishedAutoCopiedToast = false
+        polishClipboardBaseline = NSPasteboard.general.changeCount
         polishStatusCode = 200
         polishIsEventStream = false
         polishStream = PolishStreamAccumulator()
@@ -1636,7 +1673,12 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
     private func autoCopyPolishedText(_ text: String) {
         guard !text.isEmpty else { return }
-        ClipboardGuard.writeProtected(text, to: .general)
+        guard ClipboardGuard.writeProtectedIfUnchanged(text, to: NSPasteboard.general, since: polishClipboardBaseline) else {
+            polishedCopied = false
+            polishClipboardNotice = CaptureNotice.resultNotCopied
+            return
+        }
+        polishClipboardNotice = ""
         showCopiedConfirmation()
     }
 
@@ -1665,6 +1707,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     func copyPolishedText() {
         guard !polishedOutputText.isEmpty else { return }
         // An explicit Copy click is a normal clipboard write.
+        polishClipboardNotice = ""
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(polishedOutputText, forType: .string)
         showCopiedConfirmation()
@@ -2435,6 +2478,14 @@ struct InlinePopoverView: View {
                                 .padding(.vertical, 1)
                         }
                         .frame(maxHeight: 140)
+                    }
+
+                    if !vm.polishClipboardNotice.isEmpty {
+                        Text(vm.polishClipboardNotice)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .padding(8)
