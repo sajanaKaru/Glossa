@@ -42,6 +42,12 @@ public struct ConflictCandidate: Identifiable, Equatable {
     }
 }
 
+/// Identifies one Keychain item without its secret.
+public struct KeychainEntry: Equatable {
+    public let service: String
+    public let account: String
+}
+
 /// KeychainHelper provides secure storage and retrieval of AI API keys
 /// using the macOS Security.framework (kSecClassGenericPassword).
 public final class KeychainHelper {
@@ -71,15 +77,12 @@ public final class KeychainHelper {
         return accounts
     }
 
-    public static var legacyVaultPath: String {
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/OpenBot/agent-api-keys/.vault/GROQ_API_KEY")
-            .path
-    }
+    /// Requested class for stored keys; items are never marked synchronizable.
+    /// macOS ignores this attribute in the file-based login keychain that ad-hoc signed builds
+    /// use. It takes effect only with the data-protection keychain, which needs a Developer ID
+    /// signature and entitlement.
+    public static var itemAccessibility: CFString { kSecAttrAccessibleWhenUnlockedThisDeviceOnly }
 
-    // Migration flags
-    private static let legacyMigrationFlagKey = "com.glossa.macos.hasMigratedLegacyKey"
-    private static let migrationV2FlagKey = "com.glossa.macos.hasMigratedVaultV2"
     // Explicit deletion flag to respect intentional user key removal
     static let explicitDeletionFlagKey = "com.glossa.macos.hasExplicitlyDeletedKey"
     static let legacyExplicitDeletionFlagKey = "com.lingobar.macos.hasExplicitlyDeletedKey"
@@ -108,7 +111,7 @@ public final class KeychainHelper {
                     kSecAttrService as String: service,
                     kSecAttrAccount as String: acc
                 ]
-                let status = SecItemDelete(query as CFDictionary)
+                let status = Self.removeItem(query)
                 if status != errSecSuccess && status != errSecItemNotFound {
                     deletionFailedStatus = status
                 }
@@ -220,7 +223,7 @@ public final class KeychainHelper {
                     kSecAttrService as String: service,
                     kSecAttrAccount as String: acc
                 ]
-                let status = SecItemDelete(query as CFDictionary)
+                let status = Self.removeItem(query)
                 if status != errSecSuccess && status != errSecItemNotFound {
                     allCleaned = false
                 }
@@ -317,7 +320,7 @@ public final class KeychainHelper {
                 kSecAttrService as String: service,
                 kSecAttrAccount as String: id
             ]
-            let status = SecItemDelete(query as CFDictionary)
+            let status = Self.removeItem(query)
             if status != errSecSuccess && status != errSecItemNotFound {
                 throw KeychainError.statusError(status)
             }
@@ -352,7 +355,7 @@ public final class KeychainHelper {
                 kSecAttrService as String: service,
                 kSecAttrAccount as String: acc
             ]
-            let status = SecItemDelete(fallbackQuery as CFDictionary)
+            let status = Self.removeItem(fallbackQuery)
             if status != errSecSuccess && status != errSecItemNotFound {
                 throw KeychainError.statusError(status)
             }
@@ -360,37 +363,15 @@ public final class KeychainHelper {
         fallbackRecoveryWarning = nil
     }
 
-    /// Indicates whether a valid non-empty key exists in the legacy vault file.
-    public var isLegacyVaultKeyAvailable: Bool {
-        guard FileManager.default.fileExists(atPath: Self.legacyVaultPath) else {
-            return false
-        }
-        guard let raw = try? String(contentsOfFile: Self.legacyVaultPath, encoding: .utf8) else {
-            return false
-        }
-        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// Reads the raw key string from the legacy vault file without saving it directly to Keychain.
-    public func readLegacyVaultKey() throws -> String {
-        guard FileManager.default.fileExists(atPath: Self.legacyVaultPath) else {
-            throw KeychainError.itemNotFound
-        }
-        let raw = try String(contentsOfFile: Self.legacyVaultPath, encoding: .utf8)
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw KeychainError.invalidData
-        }
-        return trimmed
-    }
-
-    /// Explicitly imports the key from the legacy vault file into Keychain.
-    @discardableResult
-    public func importLegacyVaultKey(account: String = defaultAccount, service: String = defaultService) throws -> String {
-        let trimmed = try readLegacyVaultKey()
-        try saveKey(trimmed, account: account, service: service)
-        UserDefaults.standard.set(true, forKey: Self.migrationV2FlagKey)
-        return trimmed
+    /// Deletes an item. macOS refuses (-25244, errSecInvalidOwnerEdit) when the item was created by
+    /// an earlier build of this ad-hoc signed app, but still allows overwriting it, so the secret is
+    /// replaced with a blank. `getKey` trims, so a blank reads as absent. (Empty data is ignored by
+    /// the Keychain, hence one space.)
+    static func removeItem(_ query: [String: Any]) -> OSStatus {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecInvalidOwnerEdit else { return status }
+        let blank: [String: Any] = [kSecValueData as String: Data(" ".utf8)]
+        return SecItemUpdate(query as CFDictionary, blank as CFDictionary)
     }
 
     /// Saves or updates the API key in the macOS Keychain under the specified account and service.
@@ -413,7 +394,7 @@ public final class KeychainHelper {
             // Item exists: update with SecItemUpdate
             let updateAttributes: [String: Any] = [
                 kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+                kSecAttrAccessible as String: Self.itemAccessibility
             ]
             let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
             guard updateStatus == errSecSuccess else {
@@ -423,14 +404,15 @@ public final class KeychainHelper {
             // Item does not exist: add new item
             var attributes = query
             attributes[kSecValueData as String] = data
-            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            attributes[kSecAttrAccessible as String] = Self.itemAccessibility
+            attributes[kSecAttrSynchronizable as String] = false
 
             let addStatus = SecItemAdd(attributes as CFDictionary, nil)
             if addStatus == errSecDuplicateItem {
                 // In case of concurrent write, fallback to SecItemUpdate
                 let updateAttributes: [String: Any] = [
                     kSecValueData as String: data,
-                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+                    kSecAttrAccessible as String: Self.itemAccessibility
                 ]
                 let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
                 guard updateStatus == errSecSuccess else {
@@ -444,23 +426,25 @@ public final class KeychainHelper {
         }
 
         // When saving a primary key:
-        // Only purge secondary/fallback account if explicitDeletionFlagKey is true (i.e. cleanup was pending from a prior user deletion).
-        // If explicitDeletionFlagKey is false, leave fallbackAccount intact so an unresolved conflict is not destroyed.
-        if account == Self.defaultAccount && UserDefaults.standard.bool(forKey: Self.explicitDeletionFlagKey) {
-            for acc in Self.getAllFallbackAccounts() {
-                let fallbackQuery: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: service,
-                    kSecAttrAccount as String: acc
-                ]
-                let fallbackStatus = SecItemDelete(fallbackQuery as CFDictionary)
-                if fallbackStatus != errSecSuccess && fallbackStatus != errSecItemNotFound {
-                    throw KeychainError.statusError(fallbackStatus)
+        // Only purge secondary/fallback accounts if cleanup was pending from a prior user deletion.
+        // Otherwise leave them intact so an unresolved conflict is not destroyed.
+        // Both flags are cleared: `getKey` honours either, including the pre-rename LingoBar one.
+        if account == Self.defaultAccount {
+            if UserDefaults.standard.bool(forKey: Self.explicitDeletionFlagKey) || UserDefaults.standard.bool(forKey: Self.legacyExplicitDeletionFlagKey) {
+                for acc in Self.getAllFallbackAccounts() {
+                    let fallbackQuery: [String: Any] = [
+                        kSecClass as String: kSecClassGenericPassword,
+                        kSecAttrService as String: service,
+                        kSecAttrAccount as String: acc
+                    ]
+                    let fallbackStatus = Self.removeItem(fallbackQuery)
+                    if fallbackStatus != errSecSuccess && fallbackStatus != errSecItemNotFound {
+                        throw KeychainError.statusError(fallbackStatus)
+                    }
                 }
             }
             UserDefaults.standard.removeObject(forKey: Self.explicitDeletionFlagKey)
-        } else if account == Self.defaultAccount {
-            UserDefaults.standard.removeObject(forKey: Self.explicitDeletionFlagKey)
+            UserDefaults.standard.removeObject(forKey: Self.legacyExplicitDeletionFlagKey)
         }
     }
 
@@ -521,7 +505,10 @@ public final class KeychainHelper {
 
     /// Deletes the stored API key from the macOS Keychain.
     /// Persists deletion intent and purges plaintext fallbacks first to ensure safety against partial Keychain deletion failure.
-    public func deleteKey(account: String = defaultAccount, service: String = defaultService) throws {
+    /// Every copy is attempted, including legacy-service ones (a survivor would be migrated back), and
+    /// the first failure is thrown afterwards. Returns the entries that remain as blanks.
+    @discardableResult
+    public func deleteKey(account: String = defaultAccount, service: String = defaultService) throws -> [KeychainEntry] {
         // 1. Immediately record deletion intent and purge plaintext fallback keys if default Groq account
         // Persisted first so partial failure of Keychain calls can never resurrect an old key on restart.
         if account == Self.defaultAccount {
@@ -532,83 +519,32 @@ public final class KeychainHelper {
             UserDefaults.standard.removeObject(forKey: "GROQ_API_KEY")
         }
 
-        // 2. Delete primary account from Keychain
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        if status != errSecSuccess && status != errSecItemNotFound {
-            throw KeychainError.statusError(status)
-        }
-
-        if service == Self.defaultService {
-            let legacyDeleteQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: Self.legacyService,
-                kSecAttrAccount as String: account
-            ]
-            _ = SecItemDelete(legacyDeleteQuery as CFDictionary)
-        }
-
-        // 3. Delete secondary fallback accounts from Keychain
-        if account == Self.defaultAccount {
-            for acc in Self.getAllFallbackAccounts() {
-                let fallbackQuery: [String: Any] = [
+        // 2. Primary account, then secondary fallback accounts, in the current and legacy services
+        let accounts = account == Self.defaultAccount ? [account] + Self.getAllFallbackAccounts() : [account]
+        let services = service == Self.defaultService ? [service, Self.legacyService] : [service]
+        var emptied: [KeychainEntry] = []
+        var firstFailure: OSStatus?
+        for acc in accounts {
+            for svc in services {
+                let query: [String: Any] = [
                     kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: service,
+                    kSecAttrService as String: svc,
                     kSecAttrAccount as String: acc
                 ]
-                let fallbackStatus = SecItemDelete(fallbackQuery as CFDictionary)
-                if fallbackStatus != errSecSuccess && fallbackStatus != errSecItemNotFound {
-                    throw KeychainError.statusError(fallbackStatus)
-                }
-
-                if service == Self.defaultService {
-                    let legacyFallbackQuery: [String: Any] = [
-                        kSecClass as String: kSecClassGenericPassword,
-                        kSecAttrService as String: Self.legacyService,
-                        kSecAttrAccount as String: acc
-                    ]
-                    _ = SecItemDelete(legacyFallbackQuery as CFDictionary)
+                let status = Self.removeItem(query)
+                if status == errSecSuccess {
+                    // Still present after a successful removal means it could only be blanked
+                    if SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess {
+                        emptied.append(KeychainEntry(service: svc, account: acc))
+                    }
+                } else if status != errSecItemNotFound {
+                    firstFailure = firstFailure ?? status
                 }
             }
         }
-    }
-
-    /// Performs a one-time migration from the legacy vault file if Keychain has no existing key.
-    /// If hasMigratedLegacyKey, hasExplicitlyDeletedKey, or migrationV2FlagKey is true,
-    /// it does NOT automatically re-import (avoids guessing).
-    /// Ambiguous states are resolved in SettingsView via explicit user action using importLegacyVaultKey().
-    public func migrateLegacyKeyIfNeeded(account: String = defaultAccount, service: String = defaultService) throws {
-        // 1. If user explicitly deleted their key, legacy migration was marked, or V2 migration was marked, do not auto re-import
-        if UserDefaults.standard.bool(forKey: Self.explicitDeletionFlagKey) ||
-           UserDefaults.standard.bool(forKey: Self.legacyExplicitDeletionFlagKey) ||
-           UserDefaults.standard.bool(forKey: Self.legacyMigrationFlagKey) ||
-           UserDefaults.standard.bool(forKey: "com.lingobar.macos.hasMigratedLegacyKey") ||
-           UserDefaults.standard.bool(forKey: Self.migrationV2FlagKey) ||
-           UserDefaults.standard.bool(forKey: "com.lingobar.macos.hasMigratedVaultV2") {
-            return
+        if let status = firstFailure {
+            throw KeychainError.statusError(status)
         }
-
-        // 2. Read Keychain explicitly: throws KeychainError on failure
-        let existingKey = try getKey(account: account, service: service)
-
-        // 3. If Keychain already contains a valid key, mark flag and return
-        if let existing = existingKey, !existing.isEmpty {
-            UserDefaults.standard.set(true, forKey: Self.migrationV2FlagKey)
-            return
-        }
-
-        // 4. Initial clean migration from legacy vault file
-        if FileManager.default.fileExists(atPath: Self.legacyVaultPath) {
-            let raw = try String(contentsOfFile: Self.legacyVaultPath, encoding: .utf8)
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                try saveKey(trimmed, account: account, service: service)
-            }
-        }
-        UserDefaults.standard.set(true, forKey: Self.migrationV2FlagKey)
+        return emptied
     }
 }

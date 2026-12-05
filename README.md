@@ -66,7 +66,7 @@ No browser tabs. No subscription fees. No data harvesting. Your API keys are kep
 
 - 🔐 **Multi-Provider AI with Keychain Isolation**
   Seamlessly choose between:
-  - **Groq** (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant` — ultra-fast sub-second latency)
+  - **Groq** (`openai/gpt-oss-120b`, `openai/gpt-oss-20b` — ultra-fast responses)
   - **OpenAI** (`gpt-4o-mini`, `gpt-4o`)
   - **Google Gemini** (`gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-argon`, `gemini-2.0-flash`, `gemini-2.0-flash-lite`, `gemini-1.5-flash`, `gemini-1.5-pro`)<br />
   All credentials are saved securely in your macOS Keychain (`kSecClassGenericPassword`).
@@ -110,7 +110,12 @@ Glossa requires **Accessibility** permissions to capture selected text across th
 3. Toggle the switch next to **Glossa** to **ON**.
 4. Glossa is ready to capture text globally!
 
-> **Note on Privacy**: Glossa only reads text when you explicitly press a shortcut. It does not monitor, log, or record keystrokes.
+> **Note on Privacy**
+> - **What Glossa watches**: while it is running, it observes key presses system-wide to recognise its shortcuts, `Esc` and `⌥Return`, and observes mouse clicks and scrolling to close its popover. Key presses are compared and discarded; they are not logged, stored or sent anywhere.
+> - **When text is read**: only when you trigger a shortcut or menu action. Password fields are skipped.
+> - **Apps that hide the selection**: Glossa may simulate `⌘C` to read it, restores your previous clipboard, and shows you the text. It is sent only after you click.
+> - **What is sent**: the text you act on goes to the AI provider you selected, using your own API key.
+> - **Clipboard**: automatically copied results stay on this Mac and are marked so clipboard managers can ignore them.
 
 ### 2. First Launch Notice (Gatekeeper)
 Because Glossa is an open-source tool signed with an ad-hoc developer signature rather than a paid Apple Developer certificate ($99/year), macOS Gatekeeper may display a security alert on first launch:
@@ -161,6 +166,9 @@ cd Glossa
 
 # Build Glossa-Installer.dmg and Glossa-macOS.zip
 ./package.sh
+
+# Run unit tests and release-script guard tests
+./Tests/run_tests.sh
 ```
 
 **Prerequisites**:

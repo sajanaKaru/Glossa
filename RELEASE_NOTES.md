@@ -1,10 +1,39 @@
-# Glossa v1.2.1 — Native macOS Translation & In-Place Polish
+# Glossa v1.2.2 — Security Hardening
 
-We are excited to announce **Glossa v1.2.1**, introducing strict positive-confirmation read-only surface detection and seamless dialog box fallback for macOS.
+## [1.2.2] - 2026-12-05
+
+### Security
+- **Hardened runtime**: the app is signed with the hardened runtime, which blocks library injection through `DYLD_INSERT_LIBRARIES`.
+- **Auto-replace checks its target**: the frontmost app, focused element and selected text are re-checked right before replacing. If anything changed, the result goes to the clipboard instead.
+- **No partial replacements**: a polish reply is used only if the provider reports a clean finish. Control characters are removed from it.
+- **No more key import**: Glossa no longer reads another app's API key store. If you never entered a Groq key yourself, clear it in Settings and add your own.
+- **Simulated copy**: password fields are skipped, your clipboard is restored, and copied text is sent only after you click.
+- **Network and errors**: no disk cache or cookies, no cross-origin redirects, and fixed error messages in place of raw provider text.
+- **API keys**: format is checked before a key is sent anywhere. Keys are saved as non-synchronizable; the this-device-only class is requested but has no effect until the app has a Developer ID signature.
+- **Release script**: refuses to overwrite a published version unless `--overwrite-published` is given.
+
+### Fixed
+- **Auto-replace in Safari text areas and VS Code**: these apps can report a successful write and ignore it. Glossa now reads the text back, falls back to pasting, and if it still cannot confirm the change it leaves the result on the clipboard and tells you.
+- **Clear Key**: a Groq key saved after Clear Key is read again. If a Groq key you saved earlier still shows as not configured, save it once more.
+- **Clear Key after an update**: keys saved by an earlier build can now be cleared (macOS error -25244). macOS does not let the new build delete the entry itself, so Glossa overwrites the key with a blank; Settings says so, and you can delete the empty entry in Keychain Access. If a key cannot be removed, Settings now says that and keeps the message on screen.
+
+- **Groq works again**: Groq shut down both models Glossa used. They are replaced by `openai/gpt-oss-120b` (default) and `openai/gpt-oss-20b`; a saved old selection moves to the default.
+- **Test Connection checks the model**: it now sends a very small request to the selected model, so an unavailable model is reported. Changing the model requires a new test before saving.
+
+### Expected after upgrading
+- The first time Glossa uses a stored key, macOS may ask: "Glossa wants to access key com.glossa.macos.apikey" and request your login password. The new build has a different ad-hoc signature, so this happens once per upgrade (for each saved key) and is not a fault. Choose **Always Allow**.
+
+### Known limitation
+- The app is still ad-hoc signed with an identifier-only requirement, so another local program could sign itself with the same identifier. Closing this needs a Developer ID certificate and notarization.
+
+### Changed
+- In apps that do not expose the selection through Accessibility, you now confirm the copied text before it is sent, and auto-replace is not used there.
+- Auto-replace no longer leaves the polished text on the clipboard when the replacement is confirmed.
+- A polish reply cut off at the length limit is now reported as an error instead of being shown or copied.
 
 ---
 
-### 🌟 What's New in v1.2.1
+### 🌟 Previous Release: v1.2.1
 
 - **Strict Read-Only Surface Detection**: Implemented a positive-confirmation editability engine (`InPlaceTextReplacer.isElementEditable`). Accessibility elements are strictly classified as editable only upon explicit attribute write permission or confirmed editable container ancestry.
 - **Seamless Popover Dialog Fallback**: When English Polish (`⌥⇧R` / `⌥Return`) is triggered on an uneditable surface (such as static web articles in Safari/Chrome, Preview PDF pages, or read-only documents) with auto-replace enabled, Glossa automatically falls back to opening the standard popover dialog at the selection bounds. The polished text streams visibly in the dialog and auto-copies to the clipboard with the confirmation toast ("✓ Copied to Clipboard!").
@@ -18,7 +47,7 @@ We are excited to announce **Glossa v1.2.1**, introducing strict positive-confir
 - **Pulsing Selection Visual Indicator**: A glowing, non-activating floating highlight pulses over your selected text on screen while Glossa processes the rewrite, providing intuitive visual feedback without stealing keyboard or window focus.
 - **Two-Tier Replacement Architecture**:
   - **Tier 1 (Accessibility API)**: Direct attribute write via `kAXSelectedTextAttribute` for instant zero-clipboard mutation in native AppKit editors.
-  - **Tier 2 (Synthetic Cmd+V Fallback)**: Automated synthetic paste fallback with clipboard backup for WebKit, Chromium, and Electron applications.
+  - **Tier 2 (Synthetic Cmd+V Fallback)**: Automated synthetic paste fallback for WebKit, Chromium, and Electron applications.
 - **Settings Toggle & Accessibility Status (`SettingsView`)**: New "English Polish Behavior" configuration panel featuring the "Auto-replace selected text on Polish" toggle, real-time Accessibility permission badge, and deep link to macOS Privacy & Security settings.
 - **Tactile Haptic Feedback**: Subtle physical haptic confirmation (`.alignment`) upon successful text replacement.
 - **Transient Error & Cancellation HUD**: Pressing `Esc` immediately cancels the in-flight rewrite and dismisses the overlay. API errors display a transient floating HUD anchored near the selection without cluttering your workspace.

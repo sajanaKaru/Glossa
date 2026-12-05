@@ -10,6 +10,12 @@ public enum KeyConnectionStatus: Equatable {
 }
 
 public struct SettingsView: View {
+    private static let validationSession = URLSession(
+        configuration: ProviderNetworking.makeConfiguration(timeout: 15.0),
+        delegate: SameOriginRedirectDelegate(),
+        delegateQueue: nil
+    )
+
     @Binding public var isPresented: Bool
     public var onKeySaved: (() -> Void)?
 
@@ -21,13 +27,14 @@ public struct SettingsView: View {
     @State private var isTesting: Bool = false
     @State private var initialKey: String = ""
     @State private var errorMessage: String = ""
+    // Separate from errorMessage, which field and model changes erase
+    @State private var removalNotice: KeyRemovalNotice?
     @State private var currentTestTask: URLSessionDataTask?
     @State private var currentTestRequestId: UUID?
     @State private var currentTestTimeoutWorkItem: DispatchWorkItem?
     @State private var lastTestedKey: String = ""
     @State private var pendingConflictCandidates: [ConflictCandidate] = []
     @State private var selectedConflictCandidate: ConflictCandidate? = nil
-    @State private var isLegacyVaultAvailable: Bool = false
     @State private var isPerformingProgrammaticClear: Bool = false
     @ObservedObject private var launchHelper = LaunchAtLoginHelper.shared
     @AppStorage("autoReplaceOnPolish") private var autoReplaceOnPolish: Bool = false
@@ -187,19 +194,6 @@ public struct SettingsView: View {
                 }
             }
 
-            // Legacy Vault Import option when primary key in Keychain is absent and legacy vault file exists (Groq only)
-            if selectedProvider == .groq && isLegacyVaultAvailable && initialKey.isEmpty {
-                Button(action: importFromLegacyVault) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "square.and.arrow.down")
-                        Text("Import key from legacy vault")
-                    }
-                    .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
             // Status Badge and Test Connection
             HStack(spacing: 12) {
                 // Status Badge
@@ -273,6 +267,18 @@ public struct SettingsView: View {
                         .foregroundColor(.red)
                         .lineLimit(2)
                 }
+            }
+
+            // Outcome of Clear Key when something was left in the Keychain
+            if let notice = removalNotice {
+                HStack(alignment: .top, spacing: 4) {
+                    Image(systemName: notice.isFailure ? "xmark.octagon.fill" : "info.circle.fill")
+                    Text(notice.message)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .foregroundColor(notice.isFailure ? .red : .orange)
             }
 
             Divider()
@@ -452,6 +458,7 @@ public struct SettingsView: View {
         }
         .onChange(of: selectedModel) { _, newModel in
             selectedProvider.selectedModel = newModel
+            handleModelChanged()
             onKeySaved?()
         }
     }
@@ -490,6 +497,19 @@ public struct SettingsView: View {
         if !isPerformingProgrammaticClear {
             errorMessage = ""
         }
+        // Only a newly entered key retires the notice. This runs after programmatic changes
+        // too, so it must not depend on isPerformingProgrammaticClear.
+        if !trimmed.isEmpty && trimmed != initialKey {
+            removalNotice = nil
+        }
+    }
+
+    /// A "Connected" result belongs to the model it was tested with.
+    private func handleModelChanged() {
+        cancelInFlightTest()
+        lastTestedKey = ""
+        errorMessage = ""
+        keyStatus = enteredKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .notConfigured : .unverified
     }
 
     private func loadCurrentKey() {
@@ -520,13 +540,11 @@ public struct SettingsView: View {
 
             if selectedProvider == .groq {
                 pendingConflictCandidates = try KeychainHelper.shared.getPendingConflictCandidates()
-                isLegacyVaultAvailable = KeychainHelper.shared.isLegacyVaultKeyAvailable
                 if let warning = KeychainHelper.shared.fallbackRecoveryWarning, errorMessage.isEmpty {
                     errorMessage = warning
                 }
             } else {
                 pendingConflictCandidates = []
-                isLegacyVaultAvailable = false
             }
         } catch {
             enteredKey = ""
@@ -549,6 +567,7 @@ public struct SettingsView: View {
         pendingConflictCandidates = []
         selectedConflictCandidate = nil
         errorMessage = ""
+        removalNotice = nil
         isPerformingProgrammaticClear = false
 
         selectedProvider = newProvider
@@ -580,20 +599,6 @@ public struct SettingsView: View {
         }
     }
 
-    private func importFromLegacyVault() {
-        cancelInFlightTest()
-        errorMessage = ""
-        do {
-            let vaultKey = try KeychainHelper.shared.readLegacyVaultKey()
-            enteredKey = vaultKey
-            lastTestedKey = ""
-            keyStatus = .unverified
-            isLegacyVaultAvailable = false
-        } catch {
-            errorMessage = "Failed to read legacy key: \(error.localizedDescription)"
-        }
-    }
-
     private func pasteFromClipboard() {
         if let clip = NSPasteboard.general.string(forType: .string) {
             let trimmed = clip.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -603,29 +608,44 @@ public struct SettingsView: View {
         }
     }
 
+    /// Returns true when the key is gone and there is nothing the user needs to read.
     @discardableResult
     private func deleteStoredKey() -> Bool {
-        isPerformingProgrammaticClear = true
-        defer {
-            isPerformingProgrammaticClear = false
-        }
         cancelInFlightTest()
         errorMessage = ""
-        defer {
+        removalNotice = nil
+        let account = selectedProvider.keychainAccount
+        let hadKey = !initialKey.isEmpty
+        defer { onKeySaved?() }
+
+        do {
+            let emptied = try KeychainHelper.shared.deleteKey(account: account)
             enteredKey = ""
             initialKey = ""
             lastTestedKey = ""
             keyStatus = .notConfigured
             pendingConflictCandidates = []
             selectedConflictCandidate = nil
-            isLegacyVaultAvailable = (selectedProvider == .groq) ? KeychainHelper.shared.isLegacyVaultKeyAvailable : false
-            onKeySaved?()
-        }
-        do {
-            try KeychainHelper.shared.deleteKey(account: selectedProvider.keychainAccount)
-            return true
+            if hadKey {
+                removalNotice = KeyRemovalNotice.cleared(emptied: emptied)
+            }
+            return removalNotice == nil
         } catch {
-            errorMessage = "Failed to delete key: \(error.localizedDescription)"
+            // Show what is really stored instead of an empty field
+            loadCurrentKey()
+            let stillUsed: Bool?
+            do {
+                stillUsed = try KeychainHelper.shared.getKey(account: account) != nil
+            } catch {
+                stillUsed = nil
+            }
+            errorMessage = ""
+            removalNotice = KeyRemovalNotice.failed(
+                providerName: selectedProvider.displayName,
+                account: account,
+                stillUsed: stillUsed,
+                reason: error.localizedDescription
+            )
             return false
         }
     }
@@ -639,6 +659,12 @@ public struct SettingsView: View {
 
         cancelInFlightTest()
 
+        // Reject a malformed or wrong-provider key before it leaves the Mac
+        if let reason = APIKeyValidator.validationError(for: trimmed, provider: selectedProvider) {
+            keyStatus = .invalid(reason)
+            return
+        }
+
         let requestId = UUID()
         currentTestRequestId = requestId
         isTesting = true
@@ -647,13 +673,10 @@ public struct SettingsView: View {
         let targetKey = trimmed
         let targetProvider = selectedProvider
 
-        let url = targetProvider.validationEndpoint
+        let targetModel = selectedModel
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(targetKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 3.0
+        var request = ConnectionCheck.request(provider: targetProvider, model: targetModel, key: targetKey)
+        request.timeoutInterval = 15.0
 
         let timeoutWorkItem = DispatchWorkItem { [targetKey, targetProvider] in
             guard self.currentTestRequestId == requestId else {
@@ -673,12 +696,12 @@ public struct SettingsView: View {
                 return
             }
 
-            self.keyStatus = .invalid("Connection timed out (3s)")
+            self.keyStatus = .invalid("Connection timed out (15s)")
         }
         self.currentTestTimeoutWorkItem = timeoutWorkItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeoutWorkItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: timeoutWorkItem)
 
-        let task = URLSession.shared.dataTask(with: request) { _, response, error in
+        let task = Self.validationSession.dataTask(with: request) { data, response, error in
             DispatchQueue.main.async {
                 // Generation ID validation to prevent stale callbacks and race conditions
                 guard self.currentTestRequestId == requestId else {
@@ -704,7 +727,7 @@ public struct SettingsView: View {
                     if nsErr.code == NSURLErrorCancelled {
                         return
                     } else if nsErr.code == NSURLErrorTimedOut {
-                        self.keyStatus = .invalid("Connection timed out (3s)")
+                        self.keyStatus = .invalid("Connection timed out (15s)")
                     } else {
                         self.keyStatus = .invalid("Network error")
                     }
@@ -716,19 +739,13 @@ public struct SettingsView: View {
                     return
                 }
 
-                if httpResponse.statusCode == 200 {
+                switch ConnectionCheck.evaluate(model: targetModel, statusCode: httpResponse.statusCode, body: data ?? Data()) {
+                case .ok:
                     self.keyStatus = .connected
                     self.lastTestedKey = targetKey
-                } else if httpResponse.statusCode == 400 {
-                    self.keyStatus = .invalid("Invalid Key (400)")
-                } else if httpResponse.statusCode == 401 {
-                    self.keyStatus = .invalid("Invalid Key (401)")
-                } else if httpResponse.statusCode == 403 {
-                    self.keyStatus = .invalid("Access Forbidden (403)")
-                } else if httpResponse.statusCode == 429 {
-                    self.keyStatus = .invalid("Quota / Rate Limit (429)")
-                } else {
-                    self.keyStatus = .invalid("Error (\(httpResponse.statusCode))")
+                case .failed(let badge, let detail):
+                    self.keyStatus = .invalid(badge)
+                    self.errorMessage = detail ?? ""
                 }
             }
         }
@@ -761,22 +778,24 @@ public struct SettingsView: View {
         errorMessage = ""
 
         if trimmed.isEmpty {
+            // The user has already seen what was left behind: Save just closes
+            if let notice = removalNotice, !notice.isFailure {
+                removalNotice = nil
+                isPresented = false
+                return
+            }
             if deleteStoredKey() {
                 isPresented = false
             }
             return
         }
 
+        removalNotice = nil
         do {
             try KeychainHelper.shared.saveKey(trimmed, account: selectedProvider.keychainAccount)
             initialKey = trimmed
             selectedProvider.selectedModel = selectedModel
             AIProvider.current = selectedProvider
-            if selectedProvider == .groq {
-                UserDefaults.standard.set(true, forKey: "com.glossa.macos.hasMigratedVaultV2")
-                UserDefaults.standard.set(true, forKey: "com.lingobar.macos.hasMigratedVaultV2")
-                isLegacyVaultAvailable = false
-            }
             onKeySaved?()
         } catch {
             errorMessage = "Failed to save key: \(error.localizedDescription)"
