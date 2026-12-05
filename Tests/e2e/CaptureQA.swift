@@ -624,31 +624,96 @@ struct CaptureQA {
         holdsNext("empty", resolve: ended) { $0.appCopies("   ") }
         holdsNext("no-change", resolve: ended) { _ in }
 
-        // The warning view: every notice is laid out in a scroll view, none truncated. The window is never shown.
+        // The HUD view: every message is shown in full. Windows here are never put on screen.
         do {
-            func layout(_ messages: [String]) -> (document: CGFloat, visible: CGFloat)? {
-                var model = WarningHUDModel()
-                for m in messages { model.show(m, persistent: true) }
-                let host = NSHostingView(rootView: TransientErrorHUDView(messages: model.entries, persistent: true, onDismiss: {}))
-                let frame = NSRect(x: 0, y: 0, width: 390, height: model.height)
+            let cap = WarningHUDModel.maxHeight
+            func scrollSizes(_ messages: [String]) -> (window: CGFloat, scrolls: Bool, document: CGFloat?, visible: CGFloat?) {
+                let layout = TransientErrorHUDView.layout(messages: messages, maxHeight: cap)
+                let host = NSHostingView(rootView: TransientErrorHUDView(messages: messages, scrolls: layout.scrolls, onDismiss: {}))
+                let frame = NSRect(x: 0, y: 0, width: TransientErrorHUDView.width, height: layout.height)
                 let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
                 window.contentView = host
                 window.setFrame(frame, display: false)
                 host.layoutSubtreeIfNeeded()
-                spin(0.2)
+                spin(0.05)
                 func find(_ view: NSView) -> NSScrollView? { (view as? NSScrollView) ?? view.subviews.lazy.compactMap(find).first }
-                guard let scroll = find(host), let document = scroll.documentView else { return nil }
-                return (document.frame.height, scroll.contentView.bounds.height)
+                let scroll = find(host)
+                return (layout.height, layout.scrolls, scroll?.documentView?.frame.height, scroll?.contentView.bounds.height)
             }
+            // A lower bound on the height the whole text needs: lines in a column wider than the real one
+            func needed(_ message: String) -> CGFloat {
+                let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+                let box = (message as NSString).boundingRect(with: NSSize(width: 330, height: 10_000),
+                                                            options: [.usesLineFragmentOrigin], attributes: [.font: font])
+                return ceil(box.height) + 16
+            }
+            var all = [InPlaceReplacementOutcome.uneditableTarget, .targetChanged, .unconfirmed, .failed, .clipboardChanged].compactMap(\.hudMessage)
+            all += CopyUncertainty.allCases.map(\.userMessage)
+            all += [ProviderErrorPresenter.lengthLimitMessage, "AI reply was incomplete. Nothing was replaced or copied.",
+                    "Stream completed with empty output.",
+                    "Keychain error accessing Google Gemini API Key: The user name or passphrase you entered is not correct."]
+            for provider in AIProvider.allCases {
+                all.append("\(provider.displayName) API Key not configured. Please open Settings (⌘,) to configure.")
+                all.append(ProviderErrorPresenter.timeoutMessage(provider: provider, model: "openai/gpt-oss-120b"))
+                all.append(ProviderErrorPresenter.userMessage(provider: provider, statusCode: nil, isQuota: true, reason: "RESOURCE_EXHAUSTED"))
+                for code in [400, 401, 403, 404, 429, 503] {
+                    all.append(ProviderErrorPresenter.userMessage(provider: provider, statusCode: code, isQuota: false, reason: "FAILED_PRECONDITION"))
+                    all.append(ProviderErrorPresenter.userMessage(provider: provider, statusCode: code, isQuota: true, reason: "RESOURCE_EXHAUSTED"))
+                }
+            }
+            let cut = all.filter { message in
+                let r = scrollSizes([message])
+                return r.scrolls || r.window < needed(message) || r.window >= cap
+            }
+            check(all.count > 40 && cut.isEmpty, "every one of \(all.count) HUD messages is shown in full without scrolling: \(cut.prefix(3))")
+            let long = scrollSizes([CaptureNotice.replacementSkippedClipboardChanged])
+            check(long.window > TransientErrorHUDView.minHeight, "the three-line clipboard message gets a taller window: \(long.window)")
+
+            let system = scrollSizes([String(repeating: "A very long system error description. ", count: 60)])
+            check(system.scrolls && system.window == cap && (system.document ?? 0) > (system.visible ?? .infinity),
+                  "an oversized message scrolls instead of being cut: \(system)")
+
             let advice = [CancelCleanup.mayStillArrive.userMessage ?? "", CancelCleanup.leftOnClipboard.userMessage ?? "", CaptureNotice.captureHeldBack]
                 + CopyUncertainty.allCases.map { $0.userMessage + " " + CaptureNotice.clipboardAfterRejectedCopy }
-            let many = layout(advice), one = layout([advice[0]]), fewer = layout(Array(advice.prefix(3)))
-            check(many != nil && one != nil && fewer != nil, "the persistent warning view scrolls")
-            if let many, let one, let fewer {
-                check(many.visible <= WarningHUDModel.maxHeight && many.document > many.visible, "many warnings overflow into the scroll area: \(many)")
-                check(one.document <= one.visible + 1, "one warning fits without scrolling: \(one)")
-                check(many.document > fewer.document * 2, "every notice takes its own full height: \(many) vs \(fewer)")
-            }
+            let many = scrollSizes(advice)
+            check(many.scrolls && many.window == cap && (many.document ?? 0) > (many.visible ?? .infinity), "many warnings overflow into the scroll area: \(many)")
+            check(advice.allSatisfy { !scrollSizes([$0]).scrolls }, "each warning alone fits without scrolling")
+        }
+
+        // KNOWN LIMITS, asserted so the bug report rests on a reproduction rather than on reading the source
+        do {
+            let r = Run()
+            r.env.put("earlier clipboard")
+            r.env.appCopies("late", at: 400)
+            r.begin(.translate, tag: "cap-none-limit-late-1")
+            spin(0.05)
+            r.controller.cancelCapture()
+            r.clock.seconds += 5
+            r.env.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: nil)
+            r.env.copyAfterMs = nil
+            r.env.afterCopyKey = (5, { r.env.put("OLD SELECTION") })
+            r.begin(.translate, tag: "cap-limit-late-after-hold")
+            wait { r.outcome != nil && !r.controller.isCapturing }
+            check(r.outcome == .started(text: "OLD SELECTION"), "KNOWN LIMIT: a copy later than the 3 s hold is taken for the new one: \(String(describing: r.outcome))")
+            settle(r.vm)
+            r.finish()
+        }
+        do {
+            let r = Run()
+            r.env.put("earlier clipboard")
+            r.env.afterCopyKey = (5, { r.env.put("ANOTHER APP TEXT") })
+            r.begin(.translate, tag: "cap-limit-foreign-write")
+            wait { r.outcome != nil }
+            check(r.outcome == .started(text: "ANOTHER APP TEXT"), "KNOWN LIMIT: another program's write right after ⌘C is sent as the selection: \(String(describing: r.outcome))")
+            settle(r.vm)
+            r.env.afterCopyKey = nil
+            let posted = r.env.posted
+            r.env.appCopies("next selection", at: 20)
+            r.begin(.translate, tag: "cap-limit-accepted-not-held")
+            wait { r.outcome != nil && !r.controller.isCapturing }
+            check(r.env.posted == posted + 1, "KNOWN LIMIT: an accepted capture starts no hold")
+            settle(r.vm)
+            r.finish()
         }
 
         print("SUMMARY \(total - fails)/\(total)")

@@ -1067,8 +1067,9 @@ struct SecurityPolicyTests {
         hud.show("Third failure.", persistent: false)
         expect(hud.advice.count == 9 && hud.passing == "Third failure." && hud.entries.count == 10,
                "passing messages replace each other and never push out a warning")
-        expect(hud.height > WarningHUDModel.height(for: ["x"], persistent: true), "more text makes a taller window")
-        expect(WarningHUDModel.height(for: [String(repeating: "word ", count: 400)], persistent: true) == WarningHUDModel.maxHeight, "the window height is capped; the rest scrolls")
+        expect(WarningHUDModel.displaySeconds(for: "Short.") == 3.5, "a short passing message stays 3.5 s")
+        expect(WarningHUDModel.displaySeconds(for: CaptureNotice.replacementSkippedClipboardChanged) > 9, "a long one stays long enough to read")
+        expect(WarningHUDModel.displaySeconds(for: String(repeating: "x", count: 900)) == 12, "but at most 12 s")
         hud.hide()
         expect(hud.text.isEmpty && !hud.isPersistent && !hud.keepsWarning, "an explicit dismiss clears everything")
         hud.show("Passing error", persistent: false)

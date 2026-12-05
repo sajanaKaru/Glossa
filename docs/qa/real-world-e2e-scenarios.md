@@ -1,4 +1,4 @@
-# Glossa — Real-World End-to-End Scenarios (1.2.2 Build 15)
+# Glossa — Real-World End-to-End Scenarios (1.2.2 Build 16)
 
 **Any step on a real Mac, app, key or provider needs the owner's permission, asked fresh each time, through CTO.**
 
@@ -62,4 +62,4 @@ Auto-replace in a heavily loaded web editor. Count the copies of the polished te
 Trigger Gemini `400` (`INVALID_ARGUMENT`), `404` (`NOT_FOUND`), `429` (`RESOURCE_EXHAUSTED`), `503` (`UNAVAILABLE`), and an in-stream array error across polish, translate, and Test Connection. Expect `(status, CODE)` in UI messages, billing guidance on quota errors, status+code only in `[Glossa]` logs, and prose `status` values redacted. Automated offline check: `./Tests/e2e/run_scope.sh` (`ErrorCodeQA` 36/36).
 
 ## 19. Clipboard during polish (SEC-105, SEC-106)
-Copy a made-up note. With auto-replace on, polish in TextEdit (direct write) and then in a Safari text area or VS Code (paste fallback). Expect the text replaced, and record whether the note is still on the clipboard. Repeat, copying something else before the reply: TextEdit should still replace; where paste is needed expect no replacement, your newer copy kept, no popover and a HUD (record whether its text is cut off). With auto-replace off, polish a selection Glossa reads through Accessibility: the note is expected to be overwritten by the result (accepted risk).
+Copy a made-up note. With auto-replace on, polish in TextEdit (direct write) and then in a Safari text area or VS Code (paste fallback). Expect the text replaced, and record whether the note is still on the clipboard. Repeat, copying something else before the reply: TextEdit should still replace; where paste is needed expect no replacement, your newer copy kept, no popover and a HUD (its whole text must be readable, near a screen edge too, and it should stay about 10 s unless you click or scroll). With auto-replace off, polish a selection Glossa reads through Accessibility: the note is expected to be overwritten by the result (accepted risk).

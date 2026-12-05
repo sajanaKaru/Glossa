@@ -90,44 +90,52 @@ final class TransientErrorHUDPanel: NSPanel {
 
 // MARK: - Transient Error HUD View
 struct TransientErrorHUDView: View {
+    static let width: CGFloat = 390
+    static let minHeight: CGFloat = 54
+
     let messages: [String]
-    /// Persistent warnings are never truncated: each is shown in full and the list scrolls when it is too tall.
-    var persistent: Bool = false
+    /// True only when the full text is taller than the window may be; it then scrolls. Nothing is ever truncated.
+    var scrolls: Bool = false
     var onDismiss: () -> Void
 
-    private func label(_ message: String) -> some View {
-        Text(message)
-            .font(.system(size: 11.5, weight: .medium))
-            .foregroundColor(.primary)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    /// The window height that shows every message in full, measured from the real view, and whether the
+    /// list has to scroll because that height is more than `maxHeight`.
+    static func layout(messages: [String], maxHeight: CGFloat) -> (height: CGFloat, scrolls: Bool) {
+        let probe = NSHostingView(rootView: TransientErrorHUDView(messages: messages, onDismiss: {}).frame(width: width))
+        let natural = ceil(probe.fittingSize.height)
+        return (min(max(natural, minHeight), maxHeight), natural > maxHeight)
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(messages.enumerated()), id: \.offset) { index, message in
+                if index > 0 { Divider() }
+                Text(message)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 
     var body: some View {
-        HStack(alignment: persistent ? .top : .center, spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundColor(.orange)
                 .font(.system(size: 13, weight: .semibold))
 
-            if persistent {
-                VStack(alignment: .leading, spacing: 6) {
-                    if messages.count > 1 {
-                        Text("\(messages.count) notices · scroll to read all")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.secondary)
-                    }
-                    ScrollView(.vertical, showsIndicators: true) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(messages.enumerated()), id: \.offset) { index, message in
-                                if index > 0 { Divider() }
-                                label(message)
-                            }
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 6) {
+                if messages.count > 1 {
+                    Text(scrolls ? "\(messages.count) notices · scroll to read all" : "\(messages.count) notices")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.secondary)
                 }
-            } else {
-                label(messages.joined(separator: "\n"))
-                    .lineLimit(2)
+                if scrolls {
+                    ScrollView(.vertical, showsIndicators: true) { list }
+                } else {
+                    list
+                }
             }
 
             Spacer(minLength: 4)
@@ -217,22 +225,24 @@ final class SelectionOverlayController {
             errorHUDPanel = TransientErrorHUDPanel()
         }
 
-        let hudView = TransientErrorHUDView(
-            messages: hudModel.entries,
-            persistent: persistent,
-            onDismiss: { [weak self] in
-                self?.hideErrorHUD()
-            }
-        )
-
         guard let hudPanel = errorHUDPanel else { return }
-        hudPanel.contentView = NSHostingView(rootView: hudView)
 
         // Compute positioning anchored near the selection
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(targetRect) }) ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let margin: CGFloat = 8
-        let hudSize = NSSize(width: 390, height: min(hudModel.height, visibleFrame.height - 2 * margin))
+        let layout = TransientErrorHUDView.layout(
+            messages: hudModel.entries,
+            maxHeight: min(WarningHUDModel.maxHeight, visibleFrame.height - 2 * margin)
+        )
+        let hudSize = NSSize(width: TransientErrorHUDView.width, height: layout.height)
+        hudPanel.contentView = NSHostingView(rootView: TransientErrorHUDView(
+            messages: hudModel.entries,
+            scrolls: layout.scrolls,
+            onDismiss: { [weak self] in
+                self?.hideErrorHUD()
+            }
+        ))
 
         var originX = targetRect.origin.x + (targetRect.width - hudSize.width) / 2.0
         var originY = targetRect.origin.y - hudSize.height - margin
@@ -251,12 +261,12 @@ final class SelectionOverlayController {
 
         if persistent { return }
 
-        // Auto-dismiss after 3.5 seconds
+        // Auto-dismiss, later for longer text
         let workItem = DispatchWorkItem { [weak self] in
             self?.hideErrorHUD()
         }
         self.errorDismissWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + WarningHUDModel.displaySeconds(for: message), execute: workItem)
     }
 
     func hideErrorHUD() {

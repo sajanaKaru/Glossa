@@ -562,9 +562,6 @@ struct WarningHUDModel {
     var isPersistent: Bool { !advice.isEmpty }
     /// True while a persistent warning is up: the next capture or overlay must leave it in place.
     var keepsWarning: Bool { isPersistent }
-    /// The window height. Beyond `maxHeight` the content scrolls.
-    var height: CGFloat { Self.height(for: entries, persistent: isPersistent) }
-
     mutating func show(_ message: String, persistent: Bool) {
         if persistent {
             if advice.isEmpty { passing = nil }
@@ -580,13 +577,9 @@ struct WarningHUDModel {
         passing = nil
     }
 
-    /// An estimate: about 45 characters per line of the 390 pt window, 15 pt per line, plus the gaps between
-    /// notices and the count line shown above two or more.
-    static func height(for entries: [String], persistent: Bool) -> CGFloat {
-        guard persistent else { return 54 }
-        let lines = entries.reduce(0) { $0 + max(1, ($1.count + 44) / 45) }
-        let gaps = CGFloat(max(entries.count - 1, 0)) * 13 + (entries.count > 1 ? 20 : 0)
-        return min(max(CGFloat(lines) * 15 + gaps + 24, 54), maxHeight)
+    /// How long a passing message stays: at least 3.5 s, longer for long text, at most 12 s.
+    static func displaySeconds(for message: String) -> Double {
+        min(max(3.5, Double(message.count) / 15), 12)
     }
 }
 

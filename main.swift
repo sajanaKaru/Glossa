@@ -151,6 +151,21 @@ final class InlinePopoverPanel: NSPanel {
     }
 }
 
+// MARK: - Auto-replace messages
+extension InPlaceReplacementOutcome {
+    /// What the HUD says after auto-replace; nil when the text was replaced.
+    var hudMessage: String? {
+        switch self {
+        case .success: return nil
+        case .uneditableTarget: return "Selected text is read-only. Polished text copied to clipboard."
+        case .targetChanged: return "App or selection changed. Polished text copied to clipboard."
+        case .unconfirmed: return "Couldn't confirm the replacement. Polished text is on the clipboard."
+        case .failed: return "Could not replace text. Polished text copied to clipboard."
+        case .clipboardChanged: return CaptureNotice.replacementSkippedClipboardChanged
+        }
+    }
+}
+
 // MARK: - Action Trigger Modes
 enum ActionTriggerMode {
     case translate
@@ -898,21 +913,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.headlessTargetBounds = nil
 
             InPlaceTextReplacer.replaceSelectedText(with: polishedText, target: target, clipboardBaseline: self.viewModel.polishClipboardBaseline) { outcome in
-                let message: String
-                switch outcome {
-                case .success:
-                    return
-                case .uneditableTarget:
-                    message = "Selected text is read-only. Polished text copied to clipboard."
-                case .targetChanged:
-                    message = "App or selection changed. Polished text copied to clipboard."
-                case .unconfirmed:
-                    message = "Couldn't confirm the replacement. Polished text is on the clipboard."
-                case .failed:
-                    message = "Could not replace text. Polished text copied to clipboard."
-                case .clipboardChanged:
-                    message = CaptureNotice.replacementSkippedClipboardChanged
-                }
+                guard let message = outcome.hudMessage else { return }
                 SelectionOverlayController.shared.showErrorHUD(message: message, near: targetBounds)
             }
         }
