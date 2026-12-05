@@ -194,7 +194,8 @@ final class ShortcutController {
     }
 
     private func noteCancel(_ cleanup: CancelCleanup) {
-        if cleanup == .mayStillArrive { quarantine.recordUnresolvedCopy(at: now()) }
+        // A changed clipboard does not prove our copy landed, so every sent ⌘C stays unresolved
+        if cleanup != .nothingToClean { quarantine.recordUnresolvedCopy(at: now()) }
     }
 
     func beginCopy(env: CopyEnvironment, mode: ActionTriggerMode, appName: String, anchor: NSRect, isTrusted: Bool) {
@@ -242,6 +243,8 @@ final class ShortcutController {
     }
 
     private func finish(_ result: CopyCaptureResult, mode: ActionTriggerMode, appName: String, anchor: NSRect, copySent: Bool) {
+        // Only an accepted capture counts as answered. Rejected, empty and unanswered ones may still be in flight
+        if case .text = result {} else if copySent { quarantine.recordUnresolvedCopy(at: now()) }
         switch result {
         case .text(let text):
             viewModel.isManualInputMode = false
@@ -255,9 +258,8 @@ final class ShortcutController {
             }
             lastOutcome = .started(text: text)
         case .noSelection:
-            openManual(notice: nil, anchor: anchor)
+            openManual(notice: copySent ? CaptureNotice.noText : nil, anchor: anchor)
         case .noChange:
-            if copySent { quarantine.recordUnresolvedCopy(at: now()) }
             openManual(notice: CaptureNotice.noChange, anchor: anchor)
         case .uncertain(.focusUnavailable):
             openManual(notice: CopyUncertainty.focusUnavailable.userMessage, anchor: anchor)

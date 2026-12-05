@@ -2,6 +2,7 @@
 #error("Build the e2e harness with -D GLOSSA_NO_SYSTEM_KEYCHAIN (Tests/e2e scripts do); without it KeychainHelper would use the login Keychain")
 #endif
 import AppKit
+import SwiftUI
 
 // Shortcut capture end to end without a click, against a private pasteboard and the local fake provider.
 // Runs the real ShortcutController, CopySession, PopoverViewModel and network code on the real main run loop
@@ -166,7 +167,7 @@ struct CaptureQA {
         }
         blocked("copy-too-late", check: { $0.outcome == .manualInput(notice: CaptureNotice.noChange) }) { $0.appCopies("very late text", at: 400) }
         blocked("nochange", check: { $0.outcome == .manualInput(notice: CaptureNotice.noChange) && $0.vm.manualInputNotice == CaptureNotice.noChange && $0.presenter.manual == 1 }) { _ in }
-        blocked("empty-copy", check: { $0.outcome == .manualInput(notice: nil) && $0.vm.manualInputNotice.isEmpty }) { $0.appCopies("   ") }
+        blocked("empty-copy", check: { $0.outcome == .manualInput(notice: CaptureNotice.noText) && $0.vm.manualInputNotice == CaptureNotice.noText }) { $0.appCopies("   ") }
         blocked("second-writer", check: warns(.clipboardChangedAgain)) { env in
             env.appCopies("selected")
             env.afterCopyKey = (40, { env.put("someone else") })
@@ -544,6 +545,110 @@ struct CaptureQA {
             check(r.env.posted == postedBefore + 1 && r.outcome == .started(text: "fresh text"), "quarantine: after the window a new capture works: \(String(describing: r.outcome))")
             settle(r.vm)
             r.finish()
+        }
+
+        // Auto-replace: the direct Accessibility write needs no clipboard; only the clipboard-based tiers obey the guard
+        do {
+            // A reference to this process only; the harness fakes every read and write made through it
+            let element = AXUIElementCreateApplication(getpid())
+            let target = ReplacementTarget(focusedElement: element, textElement: element,
+                                           snapshot: SelectionSnapshot(frontmostPID: getpid(), text: "original", range: nil))
+            func replace(_ name: String, changed: Bool, expect: InPlaceReplacementOutcome, writes: Int, pastes: Int,
+                         board: String, _ configure: (QAAX) -> Void) {
+                QAConfig.board.clearContents()
+                QAConfig.board.setString("earlier data", forType: .string)
+                let baseline = QAConfig.board.changeCount
+                if changed { QAConfig.board.clearContents(); QAConfig.board.setString("newer data", forType: .string) }
+                let fake = QAAX()
+                configure(fake)
+                QAAX.fake = fake
+                var outcome: InPlaceReplacementOutcome?
+                InPlaceTextReplacer.replaceSelectedText(with: "Replaced.", target: target, clipboardBaseline: baseline) { outcome = $0 }
+                wait(5) { outcome != nil }
+                spin(0.5)
+                check(outcome == expect && fake.writes == writes && fake.pastes == pastes && QAConfig.board.string(forType: .string) == board,
+                      "replace \(name): \(String(describing: outcome)) writes \(fake.writes) pastes \(fake.pastes) clipboard \(String(describing: QAConfig.board.string(forType: .string)))")
+                QAAX.fake = nil
+            }
+            replace("direct write, clipboard changed", changed: true, expect: .success, writes: 1, pastes: 0, board: "newer data") { $0.effects = [.applied] }
+            replace("direct write, clipboard untouched", changed: false, expect: .success, writes: 1, pastes: 0, board: "earlier data") { $0.effects = [.applied] }
+            replace("write refused, clipboard changed", changed: true, expect: .clipboardChanged, writes: 1, pastes: 0, board: "newer data") { $0.writeResult = .failure }
+            replace("write ignored, clipboard changed", changed: true, expect: .clipboardChanged, writes: 1, pastes: 0, board: "newer data") { $0.effects = [.unchanged] }
+            replace("write unclear, clipboard changed", changed: true, expect: .clipboardChanged, writes: 1, pastes: 0, board: "newer data") { $0.effects = [.unknown] }
+            replace("write unclear, clipboard untouched", changed: false, expect: .unconfirmed, writes: 1, pastes: 0, board: "Replaced.") { $0.effects = [.unknown] }
+            replace("target changed, clipboard changed", changed: true, expect: .clipboardChanged, writes: 0, pastes: 0, board: "newer data") { $0.targetUnchanged = false }
+            replace("target changed, clipboard untouched", changed: false, expect: .targetChanged, writes: 0, pastes: 0, board: "Replaced.") { $0.targetUnchanged = false }
+            replace("read-only, clipboard changed", changed: true, expect: .clipboardChanged, writes: 0, pastes: 0, board: "newer data") { $0.editable = false }
+            replace("read-only, clipboard untouched", changed: false, expect: .uneditableTarget, writes: 0, pastes: 0, board: "Replaced.") { $0.editable = false }
+            replace("paste lands, previous data put back", changed: false, expect: .success, writes: 1, pastes: 1, board: "earlier data") { $0.effects = [.unchanged, .applied] }
+            replace("paste not seen, result stays", changed: false, expect: .unconfirmed, writes: 1, pastes: 1, board: "Replaced.") { $0.effects = [.unchanged, .unknown] }
+        }
+
+        // Every sent ⌘C whose text was not used holds back the next capture, whatever the clipboard shows
+        func holdsNext(_ name: String, resolve: (Run) -> Void, setup: (CaptureEnv) -> Void) {
+            let r = Run()
+            r.env.put("earlier clipboard")
+            setup(r.env)
+            r.begin(.translate, tag: "cap-none-hold-\(name)")
+            resolve(r)
+            check(!r.controller.isCapturing && r.env.posted == 1 && r.vm.requestSentTo == nil, "\(name): the first capture ended unsent")
+            // The original selection lands late; a quick second shortcut must not take it for its own
+            r.env.put("OLD SELECTION")
+            r.env.copyAfterMs = nil; r.env.afterCopyKey = nil
+            r.env.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: nil)
+            r.presenter.warnings.removeAll()
+            r.clock.seconds += 1
+            r.env.appCopies("OLD SELECTION", at: 5)
+            r.begin(.translate, tag: "cap-none-hold-next-\(name)")
+            spin(0.3)
+            check(r.env.posted == 1 && !r.controller.isCapturing && r.outcome == .warning(CaptureNotice.captureHeldBack)
+                  && r.presenter.warnings == [CaptureNotice.captureHeldBack] && r.vm.requestSentTo == nil,
+                  "\(name): no second ⌘C and nothing sent: \(String(describing: r.outcome))")
+            r.finish()
+        }
+        holdsNext("foreign-before-cancel", resolve: { r in
+            spin(0.003)
+            r.env.put("another app's data")
+            check(r.controller.cancelCapture() && r.controller.lastCancelCleanup == .leftOnClipboard, "a foreign write is classed as left on the clipboard")
+            check(r.presenter.warnings.contains { $0.contains("may still arrive later") } && r.hud.persistent, "and it warns of a late arrival: \(r.presenter.warnings)")
+        }) { $0.appCopies("OLD SELECTION", at: 400) }
+        func ended(_ r: Run) { wait { r.outcome != nil }; spin(0.05) }
+        holdsNext("rejected-second-writer", resolve: ended) { env in
+            env.appCopies("selected")
+            env.afterCopyKey = (40, { env.put("someone else") })
+        }
+        holdsNext("rejected-app-change", resolve: ended) { env in
+            env.appCopies("selected")
+            env.afterCopyKey = (5, { env.state = TargetState(frontmostPID: 999, isSameFocusedElement: true, selectedText: nil, selectedRange: nil) })
+        }
+        holdsNext("empty", resolve: ended) { $0.appCopies("   ") }
+        holdsNext("no-change", resolve: ended) { _ in }
+
+        // The warning view: every notice is laid out in a scroll view, none truncated. The window is never shown.
+        do {
+            func layout(_ messages: [String]) -> (document: CGFloat, visible: CGFloat)? {
+                var model = WarningHUDModel()
+                for m in messages { model.show(m, persistent: true) }
+                let host = NSHostingView(rootView: TransientErrorHUDView(messages: model.entries, persistent: true, onDismiss: {}))
+                let frame = NSRect(x: 0, y: 0, width: 390, height: model.height)
+                let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.contentView = host
+                window.setFrame(frame, display: false)
+                host.layoutSubtreeIfNeeded()
+                spin(0.2)
+                func find(_ view: NSView) -> NSScrollView? { (view as? NSScrollView) ?? view.subviews.lazy.compactMap(find).first }
+                guard let scroll = find(host), let document = scroll.documentView else { return nil }
+                return (document.frame.height, scroll.contentView.bounds.height)
+            }
+            let advice = [CancelCleanup.mayStillArrive.userMessage ?? "", CancelCleanup.leftOnClipboard.userMessage ?? "", CaptureNotice.captureHeldBack]
+                + CopyUncertainty.allCases.map { $0.userMessage + " " + CaptureNotice.clipboardAfterRejectedCopy }
+            let many = layout(advice), one = layout([advice[0]]), fewer = layout(Array(advice.prefix(3)))
+            check(many != nil && one != nil && fewer != nil, "the persistent warning view scrolls")
+            if let many, let one, let fewer {
+                check(many.visible <= WarningHUDModel.maxHeight && many.document > many.visible, "many warnings overflow into the scroll area: \(many)")
+                check(one.document <= one.visible + 1, "one warning fits without scrolling: \(one)")
+                check(many.document > fewer.document * 2, "every notice takes its own full height: \(many) vs \(fewer)")
+            }
         }
 
         print("SUMMARY \(total - fails)/\(total)")

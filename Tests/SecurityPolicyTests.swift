@@ -1060,11 +1060,15 @@ struct SecurityPolicyTests {
                "a transient message never drops a persistent warning: both stay")
         hud.show("Clipboard may hold your selection.", persistent: true)
         expect(hud.text.components(separatedBy: "Clipboard may hold your selection.").count == 2, "the same warning is not repeated")
-        for i in 1...5 { hud.show("Warning \(i)", persistent: true) }
-        expect(hud.text.contains("Warning 5") && hud.text.contains("Warning 3") && !hud.text.contains("Warning 2") && !hud.text.contains("Clipboard may hold"),
-               "only the latest few warnings are kept")
-        expect(hud.height > WarningHUDModel.height(for: "x", persistent: true), "more text makes a taller window so none is cut off")
-        expect(WarningHUDModel.height(for: String(repeating: "word ", count: 400), persistent: true) <= WarningHUDModel.maxHeight, "the window height is capped")
+        for i in 1...8 { hud.show("Warning \(i)", persistent: true) }
+        expect(hud.advice == ["Clipboard may hold your selection."] + (1...8).map { "Warning \($0)" },
+               "no undismissed warning is ever evicted by later ones")
+        hud.show("Second failure.", persistent: false)
+        hud.show("Third failure.", persistent: false)
+        expect(hud.advice.count == 9 && hud.passing == "Third failure." && hud.entries.count == 10,
+               "passing messages replace each other and never push out a warning")
+        expect(hud.height > WarningHUDModel.height(for: ["x"], persistent: true), "more text makes a taller window")
+        expect(WarningHUDModel.height(for: [String(repeating: "word ", count: 400)], persistent: true) == WarningHUDModel.maxHeight, "the window height is capped; the rest scrolls")
         hud.hide()
         expect(hud.text.isEmpty && !hud.isPersistent && !hud.keepsWarning, "an explicit dismiss clears everything")
         hud.show("Passing error", persistent: false)
@@ -1086,5 +1090,10 @@ struct SecurityPolicyTests {
         q.recordUnresolvedCopy(at: 301)
         expect(q.isActive(at: 303.5) && !q.isActive(at: 304), "a later unresolved copy restarts the window")
         expect(CaptureNotice.captureHeldBack.contains("Nothing was copied") && CaptureNotice.captureHeldBack.contains("again"), "the hold says nothing was copied and to retry")
+        expect(CaptureNotice.captureHeldBack.contains("does not guarantee"), "the hold does not claim that waiting is safe")
+        for notice in [CaptureNotice.noChange, CaptureNotice.noText, CaptureNotice.clipboardAfterRejectedCopy,
+                       CancelCleanup.mayStillArrive.userMessage ?? "", CancelCleanup.leftOnClipboard.userMessage ?? ""] {
+            expect(notice.contains("later") || notice.contains("late"), "an unresolved copy warns that it can arrive late: \(notice)")
+        }
     }
 }

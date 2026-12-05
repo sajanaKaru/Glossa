@@ -269,9 +269,9 @@ enum CancelCleanup: Equatable {
         case .nothingToClean:
             return nil
         case .mayStillArrive:
-            return "Stopped. Nothing was sent. The app may still copy your selection to the clipboard a moment later. Glossa will not remove it; clear the clipboard yourself if the text is sensitive."
+            return "Stopped. Nothing was sent. The app may still copy your selection to the clipboard later. Glossa will not remove it; clear the clipboard yourself if the text is sensitive."
         case .leftOnClipboard:
-            return "Stopped. Nothing was sent. Your clipboard may now hold the text you selected, or something another app copied. Glossa left it alone because it can't tell who wrote it; clear it yourself if the text is sensitive."
+            return "Stopped. Nothing was sent. Your clipboard may now hold the text you selected, or something another app copied, and your selection may still arrive later. Glossa left it alone because it can't tell who wrote it; clear it yourself if the text is sensitive."
         }
     }
 }
@@ -406,7 +406,7 @@ final class CopySession {
 /// Text shown around a shortcut capture. None of it claims who wrote the clipboard.
 enum CaptureNotice {
     /// Added when a copy was sent but its text was not used: the clipboard may hold the selection or another app's data.
-    static let clipboardAfterRejectedCopy = "Glossa did not change your clipboard, which may hold the selected text; clear it yourself if that text is sensitive."
+    static let clipboardAfterRejectedCopy = "Glossa did not change your clipboard, which may hold the selected text or receive it later; clear it yourself if that text is sensitive."
     /// `replacesClipboard` is true for polish, which copies its result over the selection when the reply arrives.
     static func source(appName: String, replacesClipboard: Bool = false) -> String {
         let clipboard = replacesClipboard
@@ -418,7 +418,7 @@ enum CaptureNotice {
     /// Shown when the polished result was not copied because the clipboard changed while the request ran.
     static let resultNotCopied = "Clipboard changed while polishing, so the result was not copied. Press Copy to copy it."
     /// Shown instead of a new capture while an earlier ⌘C may still land on the clipboard.
-    static let captureHeldBack = "Nothing was copied. An earlier copy may still land on your clipboard, so a new capture could pick up the wrong text. Wait a moment and press the shortcut again."
+    static let captureHeldBack = "Nothing was copied. An earlier copy may still land on your clipboard, so a new capture could pick up the wrong text. Press the shortcut again in a moment. A late copy can arrive after that too, so waiting does not guarantee the right text."
     /// Headless polish: the clipboard was left alone because another app changed it during the request.
     static let replacementSkippedClipboardChanged = "Clipboard changed while polishing, so the polished text was not copied. Check whether your text was replaced; if not, select it and polish again."
 
@@ -454,7 +454,10 @@ enum CaptureNotice {
         }
     }
 
-    static let noChange = "Nothing was copied, so nothing was sent. If you had text selected, the app may be slow: a late copy can still land on your clipboard. Select it again and retry, or type below."
+    static let noChange = "Nothing was copied, so nothing was sent. If you had text selected, a late copy can still land on your clipboard at any time, and a later shortcut could mistake it for a new one. If the text is sensitive or must be exact, type or paste it below."
+
+    /// The clipboard changed after ⌘C but held no text. That change need not be our copy.
+    static let noText = "The clipboard changed but held no text, so nothing was sent. That change may not have been your copy: your selection can still arrive later. If the text is sensitive or must be exact, type or paste it below."
 }
 
 // MARK: - Clipboard handling
@@ -546,47 +549,51 @@ enum ClipboardGuard {
 
 // MARK: - Warning window state
 
-/// What the warning window shows. A persistent warning (clipboard advice) is never dropped by a later passing
-/// message, a new capture or the selection overlay: new text is added below it, and only an explicit dismiss clears it.
+/// What the warning window shows. Persistent warnings (clipboard advice) are each kept until an explicit dismiss:
+/// no later message, new capture or overlay removes one. The latest passing message is shown below them.
+/// Persistent messages are fixed strings and repeats are merged, so the list stays short without a cap.
 struct WarningHUDModel {
-    static let maxEntries = 3
     static let maxHeight: CGFloat = 300
-    private(set) var entries: [String] = []
-    private(set) var isPersistent = false
+    private(set) var advice: [String] = []
+    private(set) var passing: String?
 
+    var entries: [String] { advice + (passing.map { [$0] } ?? []) }
     var text: String { entries.joined(separator: "\n") }
+    var isPersistent: Bool { !advice.isEmpty }
     /// True while a persistent warning is up: the next capture or overlay must leave it in place.
     var keepsWarning: Bool { isPersistent }
-    var height: CGFloat { Self.height(for: text, persistent: isPersistent) }
+    /// The window height. Beyond `maxHeight` the content scrolls.
+    var height: CGFloat { Self.height(for: entries, persistent: isPersistent) }
 
     mutating func show(_ message: String, persistent: Bool) {
-        if persistent || isPersistent {
-            if !isPersistent { entries = [] }
-            entries.removeAll { $0 == message }
-            entries.append(message)
-            entries = Array(entries.suffix(Self.maxEntries))
-            isPersistent = true
+        if persistent {
+            if advice.isEmpty { passing = nil }
+            advice.removeAll { $0 == message }
+            advice.append(message)
         } else {
-            entries = [message]
+            passing = message
         }
     }
 
     mutating func hide() {
-        entries = []
-        isPersistent = false
+        advice = []
+        passing = nil
     }
 
-    /// About 50 characters fit on a line of the 390 pt window; each line takes about 15 pt.
-    static func height(for text: String, persistent: Bool) -> CGFloat {
+    /// An estimate: about 45 characters per line of the 390 pt window, 15 pt per line, plus the gaps between
+    /// notices and the count line shown above two or more.
+    static func height(for entries: [String], persistent: Bool) -> CGFloat {
         guard persistent else { return 54 }
-        let lines = text.components(separatedBy: "\n").reduce(0) { $0 + max(1, ($1.count + 49) / 50) }
-        return min(max(CGFloat(lines) * 15 + 24, 54), maxHeight)
+        let lines = entries.reduce(0) { $0 + max(1, ($1.count + 44) / 45) }
+        let gaps = CGFloat(max(entries.count - 1, 0)) * 13 + (entries.count > 1 ? 20 : 0)
+        return min(max(CGFloat(lines) * 15 + gaps + 24, 54), maxHeight)
     }
 }
 
 // MARK: - Late copy after a cancelled capture
 
-/// A cancelled or unanswered ⌘C can still land later, with no time limit. For a short window after one, a new
+/// A ⌘C that was sent but whose text was not used (cancelled, unanswered, rejected or empty) can still land later,
+/// with no time limit: a clipboard change does not prove it was our copy. For a short window after one, a new
 /// capture is refused rather than risk taking the late text for its own. This narrows the risk; it cannot remove it.
 struct CaptureQuarantine {
     let windowSeconds: Double
