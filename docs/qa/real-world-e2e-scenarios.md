@@ -7,7 +7,7 @@ All names and texts are made up. Use a test API key. Auto-replace is **on** unle
 ## 1. Two chats, same sentence (M1)
 1. In a Slack message box and in a Notes note, type `Can you review the PR today?`.
 2. Select it in Slack, press `⌥⇧R`, and at once click into Notes and select the identical sentence.
-3. Expect: neither is changed, the HUD says the app or selection changed, and the polished text is on the clipboard.
+3. Expect: neither is changed. If nothing else was copied while the request ran, the HUD says the app or selection changed and the polished text is on the clipboard. If something was, your newer copy is kept and the HUD says the polished text was not copied.
 4. Repeat inside one app: two Slack channels, then the same sentence twice in one TextEdit document.
 
 ## 2. Terminal in front (M1)
