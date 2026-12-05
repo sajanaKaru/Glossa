@@ -644,14 +644,14 @@ struct SecurityPolicyTests {
         let rtf = NSPasteboard.PasteboardType.rtf, png = NSPasteboard.PasteboardType.png
         let rtfData = Data("{\\rtf1 made-up}".utf8), pngData = Data([0x89, 0x50, 0x4E, 0x47])
 
-        // Translate and polish both start from the same captured text; the previous clipboard comes back whole
+        // Glossa never writes the clipboard: the previous contents are not restored (macOS can't say who wrote what since),
+        // so the selection stays and nothing the app or someone else wrote is overwritten
         let env = FakeCopyEnvironment()
         env.put("Invoice #2041", extra: [(rtf, rtfData), (png, pngData)])
         env.appCopies("  Can you review the PR today?  \n")
         expect(driveCapture(env) == .text("Can you review the PR today?"), "selection captured and trimmed")
-        expect(env.pasteboard.string(forType: .string) == "Invoice #2041", "previous text restored")
-        expect(env.pasteboard.data(forType: rtf) == rtfData, "rich text preserved")
-        expect(env.pasteboard.data(forType: png) == pngData, "image data preserved")
+        expect(env.pasteboard.string(forType: .string) == "  Can you review the PR today?  \n", "the clipboard holds the app's copy, untouched")
+        expect(env.pasteboard.data(forType: rtf) == nil && env.pasteboard.data(forType: png) == nil, "the old contents are not written back")
         expect(env.posted == 1, "one simulated copy")
 
         // Stale clipboard: the app copies nothing, so the old clipboard must not become the selection
@@ -671,7 +671,7 @@ struct SecurityPolicyTests {
         expect(driveCapture(repeated) == .text("Same sentence."), "the same selection again")
         repeated.clock = 0; repeated.appCopies("A different sentence.")
         expect(driveCapture(repeated) == .text("A different sentence."), "a new selection replaces the old one")
-        expect(repeated.pasteboard.string(forType: .string) == "old", "clipboard restored after each capture")
+        expect(repeated.pasteboard.string(forType: .string) == "A different sentence.", "the clipboard is never restored over the app's copy")
 
         // Concurrent writer after the copy: nothing is sent and their write is not overwritten
         let race = FakeCopyEnvironment()
@@ -741,7 +741,8 @@ struct SecurityPolicyTests {
         secret.put("made-up-Passw0rd!", extra: [(ClipboardGuard.transientType, Data("1".utf8))])
         secret.appCopies("Selected text")
         expect(driveCapture(secret) == .text("Selected text"), "selection captured")
-        expect(secret.pasteboard.string(forType: .string) == nil, "a transient password is not restored")
+        expect(secret.pasteboard.string(forType: .string) == "Selected text" && secret.pasteboard.data(forType: ClipboardGuard.transientType) == nil,
+               "the old password is gone (the app's copy replaced it) and Glossa did not write it back")
     }
 
     // MARK: - Focus timeline and cancellation
@@ -811,7 +812,9 @@ struct SecurityPolicyTests {
         var earlyCleanup: CancelCleanup?
         early.events[5] = { earlyCleanup = earlySession.cancel() }
         expect(driveCapture(early, session: earlySession) == nil, "cancel before the first poll delivers no result")
-        expect(earlyCleanup == .restored && early.pasteboard.string(forType: .string) == "before", "a copy that landed before the first poll is cleaned up on cancel")
+        expect(earlyCleanup == .leftOnClipboard && early.pasteboard.string(forType: .string) == "Selected text",
+               "a copy that landed before the first poll is left alone on cancel, with a warning")
+        expect(earlyCleanup?.userMessage?.contains("clipboard") == true, "and the warning names the clipboard")
         expect(!early.monitoringActive, "cancel switches the monitoring off")
 
         let earlyWriter = FakeCopyEnvironment()
@@ -821,7 +824,7 @@ struct SecurityPolicyTests {
         earlyWriter.events[4] = { earlyWriter.put("someone else") }
         earlyWriter.events[6] = { writerCleanup = earlyWriterSession.cancel() }
         _ = driveCapture(earlyWriter, session: earlyWriterSession)
-        expect(writerCleanup == .leftUnverified && earlyWriter.pasteboard.string(forType: .string) == "someone else",
+        expect(writerCleanup == .leftOnClipboard && earlyWriter.pasteboard.string(forType: .string) == "someone else",
                "two writes before the first poll: ownership unknown, the newer writer stays and a warning is due")
         expect(writerCleanup?.userMessage != nil, "and the cleanup carries a warning")
 
@@ -839,7 +842,7 @@ struct SecurityPolicyTests {
         var protectedCleanup: CancelCleanup?
         earlyProtected.events[5] = { protectedCleanup = earlyProtectedSession.cancel() }
         _ = driveCapture(earlyProtected, session: earlyProtectedSession)
-        expect(protectedCleanup == .leftUnverified && earlyProtected.pasteboard.string(forType: .string) == "made-up-Passw0rd!",
+        expect(protectedCleanup == .leftOnClipboard && earlyProtected.pasteboard.string(forType: .string) == "made-up-Passw0rd!",
                "a protected entry is never overwritten on cancel")
 
         let notLanded = FakeCopyEnvironment()
@@ -856,7 +859,11 @@ struct SecurityPolicyTests {
         let beforeCopySession = CopySession(beforeCopy)
         beforeCopySession.start { _ in }
         expect(beforeCopySession.cancel() == .nothingToClean, "a session that never sent ⌘C has nothing to clean")
-        expect(CancelCleanup.restored.userMessage == nil && CancelCleanup.replacedByOther.userMessage == nil, "a clean restore needs no warning")
+        expect(CancelCleanup.nothingToClean.userMessage == nil, "nothing sent needs no warning")
+        for cleanup in [CancelCleanup.mayStillArrive, .leftOnClipboard] {
+            let message = cleanup.userMessage ?? ""
+            expect(message.contains("clipboard") && message.contains("Nothing was sent") && !message.contains("restored"), "\(cleanup) warns and promises no restore")
+        }
 
         // The focus was already wrong when the key press would be sent: no Cmd+C at all
         let wrongField = FakeCopyEnvironment()
@@ -881,13 +888,13 @@ struct SecurityPolicyTests {
         polling.runUntilIdle()
         expect(polling.pasteboard.string(forType: .string) == "Selected text", "a copy that lands after the cancel is not overwritten")
 
-        // Cancelling during the settle wait: the copy had landed and nothing else wrote, so the clipboard is put back
+        // Cancelling during the settle wait: the copy had landed; it is left as it is (no guess about who wrote it)
         let settling = FakeCopyEnvironment()
         settling.put("before"); settling.appCopies("Selected text", at: 20)
         let settlingSession = CopySession(settling)
         settling.events[35] = { settlingSession.cancel() }
         expect(driveCapture(settling, session: settlingSession) == nil, "cancel during settling delivers no result")
-        expect(settling.pasteboard.string(forType: .string) == "before", "the previous clipboard is restored")
+        expect(settling.pasteboard.string(forType: .string) == "Selected text", "the clipboard is not rewritten on cancel")
 
         // Cancelling after another writer took the clipboard: their write stays
         let writer = FakeCopyEnvironment()
@@ -904,7 +911,62 @@ struct SecurityPolicyTests {
         let doneSession = CopySession(done)
         expect(driveCapture(done, session: doneSession) == .text("Selected text"), "an uncancelled session finishes")
         doneSession.cancel()
-        expect(done.pasteboard.string(forType: .string) == "before", "cancel after the result does not touch the clipboard")
+        expect(done.pasteboard.string(forType: .string) == "Selected text", "cancel after the result does not touch the clipboard")
+
+        // Another app writes the clipboard: Glossa never overwrites it, whichever moment it lands in, translate or polish
+        for mode in ["translate", "polish"] {
+            // before the first poll, and nothing else was copied: it is taken as the copy, and stays untouched
+            let beforePoll = FakeCopyEnvironment()
+            beforePoll.put("before"); beforePoll.copyAt = 400
+            beforePoll.events[3] = { beforePoll.put("Foreign data before the first poll") }
+            let beforePollCount = { beforePoll.pasteboard.changeCount }
+            var countAfterForeign = 0
+            beforePoll.events[4] = { countAfterForeign = beforePollCount() }
+            _ = driveCapture(beforePoll)
+            expect(beforePoll.pasteboard.string(forType: .string) == "Foreign data before the first poll" && beforePoll.pasteboard.changeCount == countAfterForeign,
+                   "\(mode): a foreign write before the first poll is never overwritten")
+
+            // after the first poll, before the accept
+            let afterPoll = FakeCopyEnvironment()
+            afterPoll.put("before"); afterPoll.appCopies("Selected text", at: 20)
+            afterPoll.events[25] = { afterPoll.put("Foreign data after the first poll") }
+            _ = driveCapture(afterPoll)
+            expect(afterPoll.pasteboard.string(forType: .string) == "Foreign data after the first poll", "\(mode): a foreign write after the first poll is never overwritten")
+
+            // after the accepted copy
+            let afterAccept = FakeCopyEnvironment()
+            afterAccept.put("before"); afterAccept.appCopies("Selected text")
+            let acceptSession = CopySession(afterAccept)
+            expect(driveCapture(afterAccept, session: acceptSession) == .text("Selected text"), "\(mode): copy accepted")
+            afterAccept.put("Foreign data after the accept")
+            afterAccept.runUntilIdle()
+            expect(afterAccept.pasteboard.string(forType: .string) == "Foreign data after the accept" && acceptSession.cancel() == .nothingToClean,
+                   "\(mode): a write after the accepted copy is never overwritten, and a late cancel does nothing")
+
+            // a protected item (password manager) landing on either side of the copy is left for its owner
+            let protectedLate = FakeCopyEnvironment()
+            protectedLate.put("before"); protectedLate.appCopies("Selected text", at: 20)
+            protectedLate.events[30] = { protectedLate.put("made-up-Passw0rd!", extra: [(ClipboardGuard.concealedType, Data())]) }
+            expect(driveCapture(protectedLate) == .uncertain(.sensitiveClipboard), "\(mode): a protected write mid-capture is not used")
+            expect(protectedLate.pasteboard.string(forType: .string) == "made-up-Passw0rd!" && ClipboardGuard.containsSensitiveMarker(protectedLate.pasteboard),
+                   "\(mode): a protected entry written mid-capture is left in place with its marker")
+        }
+
+        // Cancel with no copy yet, then the slow app copies: the clipboard is not touched and the warning said it might happen
+        let slow = FakeCopyEnvironment()
+        slow.put("before"); slow.appCopies("Selected text", at: 90)
+        let slowSession = CopySession(slow)
+        var slowCleanup: CancelCleanup?
+        slow.events[15] = { slowCleanup = slowSession.cancel() }
+        _ = driveCapture(slow, session: slowSession)
+        slow.copy(); slow.runUntilIdle()
+        expect(slowCleanup == .mayStillArrive && slow.pasteboard.string(forType: .string) == "Selected text", "no copy yet at cancel: warned, and the late copy is not touched")
+
+        // No copy ever: nothing changed, nothing to warn about
+        let none = FakeCopyEnvironment()
+        none.put("before")
+        let noneCount = none.pasteboard.changeCount
+        expect(driveCapture(none) == .noChange && none.pasteboard.changeCount == noneCount, "no copy: the clipboard is untouched")
     }
 
     // MARK: - Banner and notices
@@ -924,6 +986,7 @@ struct SecurityPolicyTests {
         expect(line(nil).contains("Not sent yet"), "before the request it says not sent yet")
         let late = line("Gemini", error: true)
         expect(late.contains("delivery unknown") && !late.contains("Not sent") && !late.contains("received"), "an error after the request started says delivery unknown")
+        expect(source.contains("selection stays on your clipboard"), "the banner says the selection stays on the clipboard")
         expect(source.contains("source not verified") && !source.lowercased().contains("verified by"), "source line makes no provenance claim")
         expect(CaptureNotice.noChange.contains("late copy") && CaptureNotice.noChange.contains("nothing was sent"), "no-change notice warns about late clipboard writes")
         expect(CopyUncertainty.focusUnavailable.userMessage.contains("Nothing was sent"), "unavailable focus says nothing was sent")

@@ -163,7 +163,8 @@ enum ActionTriggerMode {
 protocol ShortcutPresenter: AnyObject {
     func showSelectionPanel(near anchor: NSRect)
     func showManualInput(near anchor: NSRect)
-    func showWarning(_ message: String, near anchor: NSRect)
+    /// `persistent` warnings stay until the user dismisses them (they carry clipboard advice the user must be able to read).
+    func showWarning(_ message: String, near anchor: NSRect, persistent: Bool)
 }
 
 /// Runs the copy-based capture without blocking the main run loop and starts the provider request only
@@ -190,7 +191,9 @@ final class ShortcutController {
     }
 
     func beginCopy(env: CopyEnvironment, mode: ActionTriggerMode, appName: String, anchor: NSRect, isTrusted: Bool) {
-        session?.cancel()
+        if let cleanup = session?.cancel(), let message = cleanup.userMessage {
+            presenter?.showWarning(message, near: self.anchor, persistent: true)
+        }
         lastOutcome = nil
         lastCancelCleanup = nil
         self.anchor = anchor
@@ -202,7 +205,7 @@ final class ShortcutController {
         started.start { [weak self, weak started] result in
             guard let self, let started, self.session === started else { return }
             self.session = nil
-            self.finish(result, mode: mode, appName: appName, anchor: anchor)
+            self.finish(result, mode: mode, appName: appName, anchor: anchor, copySent: started.copySent)
         }
     }
 
@@ -214,12 +217,12 @@ final class ShortcutController {
         self.session = nil
         lastCancelCleanup = cleanup
         if let message = cleanup.userMessage {
-            presenter?.showWarning(message, near: anchor)
+            presenter?.showWarning(message, near: anchor, persistent: true)
         }
         return true
     }
 
-    private func finish(_ result: CopyCaptureResult, mode: ActionTriggerMode, appName: String, anchor: NSRect) {
+    private func finish(_ result: CopyCaptureResult, mode: ActionTriggerMode, appName: String, anchor: NSRect, copySent: Bool) {
         switch result {
         case .text(let text):
             viewModel.isManualInputMode = false
@@ -241,8 +244,10 @@ final class ShortcutController {
         case .uncertain(.focusMonitoringUnavailable):
             openManual(notice: CopyUncertainty.focusMonitoringUnavailable.userMessage, anchor: anchor)
         case .uncertain(let reason):
-            lastOutcome = .warning(reason.userMessage)
-            presenter?.showWarning(reason.userMessage, near: anchor)
+            // Once ⌘C was sent the clipboard may hold the selection, and Glossa never removes it
+            let message = copySent ? reason.userMessage + " " + CaptureNotice.clipboardAfterRejectedCopy : reason.userMessage
+            lastOutcome = .warning(message)
+            presenter?.showWarning(message, near: anchor, persistent: copySent)
         }
     }
 
@@ -251,6 +256,69 @@ final class ShortcutController {
         viewModel.manualInputNotice = notice ?? ""
         lastOutcome = .manualInput(notice: notice)
         presenter?.showManualInput(near: anchor)
+    }
+}
+
+// MARK: - Input routing (Esc, click, scroll)
+
+/// The warning window, as far as the input rules need it.
+protocol ErrorHUDControlling: AnyObject {
+    var isErrorHUDVisible: Bool { get }
+    /// True for a warning that stays until the user dismisses it (Esc, its close button or the next capture).
+    var isPersistentWarningVisible: Bool { get }
+    func hideErrorHUD()
+}
+
+/// What Esc, a click and a scroll do. The NSEvent monitors call this and nothing else, so the rules run against
+/// fakes in tests; the monitors themselves (and the real windows) are not exercised there.
+final class InputDismissalRouter {
+    private let shortcut: ShortcutController
+    private let hud: ErrorHUDControlling
+    private let isPopoverVisible: () -> Bool
+    private let dismissPopover: () -> Void
+    private let isHeadlessActive: () -> Bool
+    private let cancelHeadless: () -> Void
+
+    init(shortcut: ShortcutController, hud: ErrorHUDControlling, isPopoverVisible: @escaping () -> Bool,
+         dismissPopover: @escaping () -> Void, isHeadlessActive: @escaping () -> Bool, cancelHeadless: @escaping () -> Void) {
+        self.shortcut = shortcut
+        self.hud = hud
+        self.isPopoverVisible = isPopoverVisible
+        self.dismissPopover = dismissPopover
+        self.isHeadlessActive = isHeadlessActive
+        self.cancelHeadless = cancelHeadless
+    }
+
+    /// Esc: stops a waiting capture first, then a headless polish, then the warning, then the popover. True when used.
+    @discardableResult
+    func escape() -> Bool {
+        if shortcut.cancelCapture() { return true }
+        if isHeadlessActive() { cancelHeadless(); return true }
+        if hud.isErrorHUDVisible { hud.hideErrorHUD(); return true }
+        if isPopoverVisible() { dismissPopover(); return true }
+        return false
+    }
+
+    /// A click in another app. Stops a waiting capture. A passing error is cleared by it, but the warning that
+    /// this very event raised, or an earlier persistent one, stays so the user can read it.
+    func click(insidePopover: Bool) {
+        shortcut.cancelCapture()
+        clearPassingError()
+        guard isPopoverVisible(), !insidePopover else { return }
+        DispatchQueue.main.async { [dismissPopover] in dismissPopover() }
+    }
+
+    func scroll() {
+        shortcut.cancelCapture()
+        clearPassingError()
+        guard isPopoverVisible() else { return }
+        DispatchQueue.main.async { [dismissPopover] in dismissPopover() }
+    }
+
+    private func clearPassingError() {
+        DispatchQueue.main.async { [hud] in
+            if hud.isErrorHUDVisible && !hud.isPersistentWarningVisible { hud.hideErrorHUD() }
+        }
     }
 }
 
@@ -273,6 +341,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var currentAnchorRect: NSRect?
     private lazy var shortcutController = ShortcutController(viewModel: viewModel, presenter: self)
+    private lazy var inputRouter = InputDismissalRouter(
+        shortcut: shortcutController,
+        hud: SelectionOverlayController.shared,
+        isPopoverVisible: { [weak self] in self?.panel.isVisible ?? false },
+        dismissPopover: { [weak self] in self?.dismissPopover() },
+        isHeadlessActive: { [weak self] in self?.isHeadlessPolishActive ?? false },
+        cancelHeadless: { [weak self] in self?.cancelHeadlessPolish() }
+    )
 
     // Headless Polish & Selection Replacement state
     var isHeadlessPolishActive: Bool = false
@@ -527,15 +603,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else if event.keyCode == 53 { // Esc key
                 DispatchQueue.main.async {
-                    if self?.shortcutController.cancelCapture() == true {
-                        return
-                    } else if self?.isHeadlessPolishActive == true {
-                        self?.cancelHeadlessPolish()
-                    } else if SelectionOverlayController.shared.isErrorHUDVisible {
-                        SelectionOverlayController.shared.hideErrorHUD()
-                    } else if self?.panel.isVisible == true {
-                        self?.dismissPopover()
-                    }
+                    self?.inputRouter.escape()
                 }
             } else if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && (self?.panel.isVisible == true) { // Option + Return to polish
                 DispatchQueue.main.async {
@@ -548,21 +616,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self = self else { return event }
             if event.keyCode == 53 { // Esc key
-                if self.shortcutController.cancelCapture() {
-                    return nil
-                }
-                if self.isHeadlessPolishActive {
-                    self.cancelHeadlessPolish()
-                    return nil
-                }
-                if SelectionOverlayController.shared.isErrorHUDVisible {
-                    SelectionOverlayController.shared.hideErrorHUD()
-                    return nil
-                }
-                if self.panel.isVisible {
-                    self.dismissPopover()
-                    return nil
-                }
+                if self.inputRouter.escape() { return nil }
             }
             guard self.panel.isVisible else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -580,34 +634,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // 4. Global Mouse Down Monitor to dismiss when clicking outside
         globalMouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self = self else { return }
-            self.shortcutController.cancelCapture()
-            if SelectionOverlayController.shared.isErrorHUDVisible {
-                DispatchQueue.main.async {
-                    SelectionOverlayController.shared.hideErrorHUD()
-                }
-            }
-            guard self.panel.isVisible else { return }
-            let clickLocation = NSEvent.mouseLocation
-            if !self.panel.frame.contains(clickLocation) {
-                DispatchQueue.main.async {
-                    self.dismissPopover()
-                }
-            }
+            self.inputRouter.click(insidePopover: self.panel.frame.contains(NSEvent.mouseLocation))
         }
 
         // 5. Global Scroll Monitor to dismiss on page / window scroll
         globalScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel]) { [weak self] _ in
-            guard let self = self else { return }
-            self.shortcutController.cancelCapture()
-            if SelectionOverlayController.shared.isErrorHUDVisible {
-                DispatchQueue.main.async {
-                    SelectionOverlayController.shared.hideErrorHUD()
-                }
-            }
-            guard self.panel.isVisible else { return }
-            DispatchQueue.main.async {
-                self.dismissPopover()
-            }
+            self?.inputRouter.scroll()
         }
     }
 
@@ -751,6 +783,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             dismissPopover()
             return
         }
+
+        // A new capture replaces an earlier persistent clipboard warning
+        SelectionOverlayController.shared.hideErrorHUD()
 
         // 1. Check Accessibility permissions and prompt system dialog if not trusted
         let isTrusted = AXIsProcessTrusted()
@@ -1031,8 +1066,8 @@ extension AppDelegate: ShortcutPresenter {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func showWarning(_ message: String, near anchor: NSRect) {
-        SelectionOverlayController.shared.showErrorHUD(message: message, near: anchor)
+    func showWarning(_ message: String, near anchor: NSRect, persistent: Bool) {
+        SelectionOverlayController.shared.showErrorHUD(message: message, near: anchor, persistent: persistent)
     }
 }
 
@@ -1171,6 +1206,10 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var selectionSourceNote: String = ""
     /// Set only when a provider request was actually started; cleared on reset and at the start of each run.
     @Published var requestSentTo: AIProvider?
+    enum RequestSide { case translate, polish }
+    /// Which output the current request fills: translate and rewrite-and-polish keep separate output and error fields,
+    /// so the banner reads only the current request's own side, never what an earlier request left on the other.
+    var activeRequestSide: RequestSide?
     /// Shown in the manual input pill when the shortcut could not read a selection.
     @Published var manualInputNotice: String = ""
     var requestLifecycleNote: String {
@@ -1179,8 +1218,8 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
             source: selectionSourceNote,
             state: CaptureNotice.state(
                 sentTo: requestSentTo?.displayName,
-                hasReply: !outputText.isEmpty || !polishedOutputText.isEmpty,
-                hasError: !errorMessage.isEmpty || !polishErrorMessage.isEmpty
+                hasReply: activeRequestSide == .polish ? !polishedOutputText.isEmpty : activeRequestSide == .translate ? !outputText.isEmpty : false,
+                hasError: activeRequestSide == .polish ? !polishErrorMessage.isEmpty : activeRequestSide == .translate ? !errorMessage.isEmpty : false
             )
         )
     }
@@ -1344,6 +1383,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         selectionSourceNote = ""
         manualInputNotice = ""
         requestSentTo = nil
+        activeRequestSide = nil
         copiesPolishResultAutomatically = true
     }
 
@@ -1353,6 +1393,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         dismissWorkItem = nil
         cancelInFlightTask()
         requestSentTo = nil
+        activeRequestSide = .translate
 
         let provider = AIProvider.current
         self.activeProvider = provider
@@ -1428,6 +1469,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         dismissWorkItem = nil
         cancelInFlightTask()
         requestSentTo = nil
+        activeRequestSide = .translate
 
         let provider = AIProvider.current
         self.activeProvider = provider
@@ -1518,6 +1560,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
         cancelPolishTask()
         requestSentTo = nil
+        activeRequestSide = .polish
 
         let provider = AIProvider.current
         self.activeProvider = provider

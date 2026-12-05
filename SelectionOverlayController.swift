@@ -91,6 +91,7 @@ final class TransientErrorHUDPanel: NSPanel {
 // MARK: - Transient Error HUD View
 struct TransientErrorHUDView: View {
     let message: String
+    var maxLines: Int = 2
     var onDismiss: () -> Void
 
     var body: some View {
@@ -102,7 +103,7 @@ struct TransientErrorHUDView: View {
             Text(message)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(.primary)
-                .lineLimit(2)
+                .lineLimit(maxLines)
                 .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 4)
@@ -146,6 +147,9 @@ final class SelectionOverlayController {
         errorHUDPanel?.isVisible ?? false
     }
 
+    /// A warning that has no timer and stays until Esc, its close button, or the next capture.
+    private(set) var isPersistentWarningVisible = false
+
     // MARK: - Overlay Management
     func showOverlay(at rect: NSRect) {
         hideErrorHUD()
@@ -175,9 +179,11 @@ final class SelectionOverlayController {
     }
 
     // MARK: - Error HUD Management
-    func showErrorHUD(message: String, near targetRect: NSRect) {
+    func showErrorHUD(message: String, near targetRect: NSRect, persistent: Bool = false) {
         hideOverlay()
         errorDismissWorkItem?.cancel()
+        errorDismissWorkItem = nil
+        isPersistentWarningVisible = persistent
 
         if errorHUDPanel == nil {
             errorHUDPanel = TransientErrorHUDPanel()
@@ -185,6 +191,7 @@ final class SelectionOverlayController {
 
         let hudView = TransientErrorHUDView(
             message: message,
+            maxLines: persistent ? 6 : 2,
             onDismiss: { [weak self] in
                 self?.hideErrorHUD()
             }
@@ -194,7 +201,7 @@ final class SelectionOverlayController {
         hudPanel.contentView = NSHostingView(rootView: hudView)
 
         // Compute positioning anchored near the selection
-        let hudSize = NSSize(width: 390, height: 54)
+        let hudSize = NSSize(width: 390, height: persistent ? 120 : 54)
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(targetRect) }) ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let margin: CGFloat = 8
@@ -214,6 +221,8 @@ final class SelectionOverlayController {
         hudPanel.setFrame(NSRect(origin: CGPoint(x: round(originX), y: round(originY)), size: hudSize), display: true)
         hudPanel.orderFrontRegardless()
 
+        if persistent { return }
+
         // Auto-dismiss after 3.5 seconds
         let workItem = DispatchWorkItem { [weak self] in
             self?.hideErrorHUD()
@@ -225,7 +234,10 @@ final class SelectionOverlayController {
     func hideErrorHUD() {
         errorDismissWorkItem?.cancel()
         errorDismissWorkItem = nil
+        isPersistentWarningVisible = false
         errorHUDPanel?.orderOut(nil)
         errorHUDPanel = nil
     }
 }
+
+extension SelectionOverlayController: ErrorHUDControlling {}

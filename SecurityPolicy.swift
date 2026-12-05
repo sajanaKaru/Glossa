@@ -254,26 +254,24 @@ protocol CopyEnvironment {
     func elapsedMilliseconds() -> Int
 }
 
-/// What `CopySession.cancel()` did about the clipboard.
+/// What `CopySession.cancel()` found on the clipboard. Glossa never writes to the clipboard to clean up: macOS does
+/// not say who wrote it, so any restore could overwrite another app's newer data. The user is told instead.
 enum CancelCleanup: Equatable {
-    /// Nothing was active or no ⌘C had been sent.
+    /// No ⌘C had been sent.
     case nothingToClean
-    /// The previous clipboard was put back.
-    case restored
-    /// Someone else wrote after the copy; their data stays and the selection is no longer there.
-    case replacedByOther
-    /// The clipboard changed but Glossa cannot show that its own copy wrote it, or it holds a protected item: left alone.
-    case leftUnverified
     /// ⌘C was sent and nothing has landed yet; a slow app may still write the selection later.
     case mayStillArrive
+    /// The clipboard changed after ⌘C. It may hold the selection, another app's data, or both in turn.
+    case leftOnClipboard
 
     var userMessage: String? {
         switch self {
-        case .nothingToClean, .restored, .replacedByOther: return nil
-        case .leftUnverified:
-            return "Stopped. Nothing was sent. Your clipboard may still hold text copied from your selection; Glossa left it alone because it can't tell who wrote it."
+        case .nothingToClean:
+            return nil
         case .mayStillArrive:
-            return "Stopped. Nothing was sent. The app may still copy your selection to the clipboard a moment later."
+            return "Stopped. Nothing was sent. The app may still copy your selection to the clipboard a moment later. Glossa will not remove it; clear the clipboard yourself if the text is sensitive."
+        case .leftOnClipboard:
+            return "Stopped. Nothing was sent. Your clipboard may now hold the text you selected, or something another app copied. Glossa left it alone because it can't tell who wrote it; clear it yourself if the text is sensitive."
         }
     }
 }
@@ -289,7 +287,6 @@ final class CopySession {
     private let env: CopyEnvironment
     private var completion: ((CopyCaptureResult) -> Void)?
     private(set) var isActive = false
-    private var previous: [NSPasteboardItem] = []
     private var startCount = 0
     private var countAtCopy: Int?
     private var before: TargetState?
@@ -297,7 +294,8 @@ final class CopySession {
     private var changedAfter: Int?
     private var startedAt = 0
     private var expectedLength: Int?
-    private var copyPosted = false
+    /// True once ⌘C was sent: from then on the clipboard may hold the selected text.
+    private(set) var copySent = false
     private var monitoring = false
     private var focusEventBaseline = 0
 
@@ -318,43 +316,26 @@ final class CopySession {
         guard now.isSameFocusedElement else { return finish(.uncertain(.focusChanged)) }
 
         let pasteboard = env.pasteboard
-        previous = ClipboardGuard.snapshot(of: pasteboard)
         startCount = pasteboard.changeCount
         before = now
         expectedLength = env.reliableSelectionLength.flatMap { $0 > 0 ? $0 : nil }
         startedAt = env.elapsedMilliseconds()
-        copyPosted = true
+        copySent = true
         guard env.postCopy() else { return finish(.noChange) }
         poll(step: 0)
     }
 
-    /// Stops without a result, so nothing is sent. Reports what happened to the clipboard.
-    /// Ownership of a clipboard write cannot be proved on macOS. The previous clipboard is put back only when
-    /// the copy was seen to land, or when exactly one change happened since the ⌘C and no protected marker is
-    /// present (a single foreign write in that instant would be mistaken for the copy). Anything else is left
-    /// alone and reported.
+    /// Stops without a result, so nothing is sent. The clipboard is never written: the previous contents are not
+    /// kept or restored (that could overwrite another app's newer data, or put an old secret back), and the result
+    /// says whether the selection may be on, or still arrive on, the clipboard so the user can be told.
     @discardableResult
     func cancel() -> CancelCleanup {
         guard isActive else { return .nothingToClean }
         isActive = false
         completion = nil
         stopMonitoring()
-        guard copyPosted else { return .nothingToClean }
-        let pasteboard = env.pasteboard
-        let now = pasteboard.changeCount
-        if let countAtCopy {
-            if now != countAtCopy { return .replacedByOther }
-            return restoreIfUnprotected(pasteboard, count: now)
-        }
-        if now == startCount { return .mayStillArrive }
-        if now == startCount + 1 { return restoreIfUnprotected(pasteboard, count: now) }
-        return .leftUnverified
-    }
-
-    private func restoreIfUnprotected(_ pasteboard: NSPasteboard, count: Int) -> CancelCleanup {
-        if ClipboardGuard.containsSensitiveMarker(pasteboard) { return .leftUnverified }
-        ClipboardGuard.restore(previous, to: pasteboard, ifChangeCountIs: count)
-        return .restored
+        guard copySent else { return .nothingToClean }
+        return env.pasteboard.changeCount == startCount ? .mayStillArrive : .leftOnClipboard
     }
 
     private func stopMonitoring() {
@@ -405,8 +386,7 @@ final class CopySession {
         ))
         switch verdict {
         case .accept(let selected):
-            // The previous clipboard comes back only when nothing has written to it since the copy
-            ClipboardGuard.restore(previous, to: pasteboard, ifChangeCountIs: countAtCopy ?? startCount)
+            // The selection stays on the clipboard: restoring the old contents could overwrite someone else's data
             finish(.text(selected))
         case .noSelection: finish(.noSelection)
         case .noChange: finish(.noChange)
@@ -425,7 +405,9 @@ final class CopySession {
 
 /// Text shown around a shortcut capture. None of it claims who wrote the clipboard.
 enum CaptureNotice {
-    static func source(appName: String) -> String { "Copied with ⌘C from \(appName) · source not verified" }
+    /// Added when a copy was sent but its text was not used: the clipboard may hold the selection or another app's data.
+    static let clipboardAfterRejectedCopy = "Glossa did not change your clipboard, which may hold the selected text; clear it yourself if that text is sensitive."
+    static func source(appName: String) -> String { "Copied with ⌘C from \(appName) · source not verified · selection stays on your clipboard" }
 
     /// Where the request stands. "Started" is not "delivered": the app only knows it began the network request.
     enum RequestState: Equatable {

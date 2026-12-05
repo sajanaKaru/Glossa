@@ -6,7 +6,9 @@ import AppKit
 // Shortcut capture end to end without a click, against a private pasteboard and the local fake provider.
 // Runs the real ShortcutController, CopySession, PopoverViewModel and network code on the real main run loop
 // with real timers, so a blocked run loop would make the cancel checks fail. The window layer (panel, HUD,
-// Accessibility reads, global event monitors) is replaced by `Presenter`; it is not covered here.
+// Accessibility reads, global event monitors) is replaced by `Presenter` and `FakeHUD`; it is not covered here.
+// The Esc / click / scroll rules run through the real `InputDismissalRouter`, but the NSEvent monitors that call it
+// in AppDelegate, and the real warning window, are not created or exercised by this harness.
 final class CaptureEnv: CopyEnvironment {
     let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.glossa.qa.capture.\(UUID().uuidString)"))
     var reliableSelectionLength: Int?
@@ -46,12 +48,26 @@ final class CaptureEnv: CopyEnvironment {
     deinit { pasteboard.releaseGlobally() }
 }
 
+final class FakeHUD: ErrorHUDControlling {
+    var visible = false, persistent = false
+    var isErrorHUDVisible: Bool { visible }
+    var isPersistentWarningVisible: Bool { persistent }
+    func hideErrorHUD() { visible = false; persistent = false }
+}
+
 final class Presenter: ShortcutPresenter {
     var panels = 0, manual = 0
     var warnings: [String] = []
+    var persistentFlags: [Bool] = []
+    var hud: FakeHUD?
     func showSelectionPanel(near anchor: NSRect) { panels += 1 }
     func showManualInput(near anchor: NSRect) { manual += 1 }
-    func showWarning(_ message: String, near anchor: NSRect) { warnings.append(message) }
+    func showWarning(_ message: String, near anchor: NSRect, persistent: Bool) {
+        warnings.append(message)
+        persistentFlags.append(persistent)
+        hud?.visible = true
+        hud?.persistent = persistent
+    }
 }
 
 @main
@@ -76,8 +92,12 @@ struct CaptureQA {
         let env = CaptureEnv()
         let vm = PopoverViewModel()
         let presenter = Presenter()
+        let hud = FakeHUD()
         let controller: ShortcutController
-        init() { controller = ShortcutController(viewModel: vm, presenter: presenter) }
+        init() {
+            presenter.hud = hud
+            controller = ShortcutController(viewModel: vm, presenter: presenter)
+        }
         func begin(_ mode: ActionTriggerMode, tag: String) {
             AIProvider.current = .gemini
             QAConfig.endpoint = URL(string: "http://127.0.0.1:18765/echo/\(tag)")
@@ -98,7 +118,8 @@ struct CaptureQA {
             check(r.outcome == .started(text: "Can you review the PR today?"), "translate captured: \(String(describing: r.outcome))")
             settle(r.vm)
             check(!r.vm.outputText.isEmpty && r.vm.errorMessage.isEmpty, "translate produced output")
-            check(r.env.pasteboard.string(forType: .string) == "old clipboard" && r.env.pasteboard.data(forType: .rtf) != nil, "clipboard restored after translate")
+            check(r.env.pasteboard.string(forType: .string) == "Can you review the PR today?" && r.env.pasteboard.data(forType: .rtf) == nil, "the old clipboard is not written back; the app's copy stays")
+            check(r.vm.requestLifecycleNote.contains("selection stays on your clipboard"), "banner says the selection stays on the clipboard")
             check(r.vm.requestLifecycleNote.contains("received the text") && r.vm.requestLifecycleNote.contains("source not verified") && !r.vm.requestLifecycleNote.contains("Sent to"), "banner says received once a reply came: \(r.vm.requestLifecycleNote)")
             check(!r.env.monitoringActive, "focus monitoring is off after the capture")
             check(r.presenter.panels == 1, "panel shown once")
@@ -126,7 +147,14 @@ struct CaptureQA {
             check(r.vm.inputText.isEmpty && !r.vm.isLoading && !r.vm.isPolishing && r.vm.requestSentTo == nil, "\(name): nothing started")
             r.finish()
         }
-        func warns(_ reason: CopyUncertainty) -> (Run) -> Bool { { $0.outcome == .warning(reason.userMessage) && $0.presenter.warnings == [reason.userMessage] } }
+        // once ⌘C was sent the warning also says the clipboard was left alone, and it stays until dismissed
+        func warns(_ reason: CopyUncertainty) -> (Run) -> Bool {
+            { r in
+                guard r.presenter.warnings.count == 1, let message = r.presenter.warnings.first else { return false }
+                return r.outcome == .warning(message) && message.hasPrefix(reason.userMessage)
+                    && message.contains(CaptureNotice.clipboardAfterRejectedCopy) && r.presenter.persistentFlags == [true] && r.hud.persistent
+            }
+        }
 
         // the main thread stalls for 250 ms right as the copy lands, so the result is too old to trust
         blocked("stale", check: warns(.stale)) { env in
@@ -221,6 +249,7 @@ struct CaptureQA {
             spin(0.5)
             check(r.outcome == nil && r.presenter.panels == 0 && r.presenter.manual == 0, "\(name): no outcome after cancel")
             check(r.presenter.warnings.isEmpty != warns, "\(name): warning shown = \(warns), got \(r.presenter.warnings)")
+            check(!warns || (r.presenter.persistentFlags == [true] && r.hud.visible && r.hud.persistent && r.presenter.warnings[0].contains("clipboard") && !r.presenter.warnings[0].contains("restored")), "\(name): the clipboard warning is persistent and promises no restore")
             check(r.env.pasteboard.string(forType: .string) == clipboard, "\(name): clipboard holds \(clipboard), got \(String(describing: r.env.pasteboard.string(forType: .string)))")
             check(!r.vm.isLoading && !r.vm.isPolishing && r.vm.requestSentTo == nil && r.vm.inputText.isEmpty, "\(name): no request after cancel")
             check(!r.controller.isCapturing && !r.env.monitoringActive, "\(name): capture ended and monitoring is off")
@@ -230,11 +259,11 @@ struct CaptureQA {
         // alone and warns; the app's late copy then does land, which is exactly the residual the warning names
         cancelled("polling", atMs: 5, copyAt: 400, clipboard: "selected text", warns: true)
         cancelled("before-copy-lands", atMs: 12, copyAt: 25, clipboard: "selected text", warns: true)
-        // a poll saw the copy: the previous clipboard is restored
-        cancelled("settling", atMs: 35, copyAt: 20, clipboard: "earlier clipboard", warns: false)
-        // the copy landed before the first poll: exactly one change since ⌘C, restored
-        cancelled("before-first-poll", atMs: 5, copyAt: 1, clipboard: "earlier clipboard", warns: false)
-        // two writes before the first poll: ownership unknown, the newer writer is kept and the user is warned
+        // a poll saw the copy, and the copy landed before the first poll: ownership is unknown either way, so the clipboard
+        // is never rewritten (the single change could be someone else's), and the user is warned
+        cancelled("settling", atMs: 35, copyAt: 20, clipboard: "selected text", warns: true)
+        cancelled("before-first-poll", atMs: 5, copyAt: 1, clipboard: "selected text", warns: true)
+        // two writes before the first poll: the newer writer is kept and the user is warned
         cancelled("two-writers-before-poll", atMs: 6, copyAt: 1, clipboard: "someone else", warns: true) { env in
             env.afterCopyKey = (3, { env.put("someone else") })
         }
@@ -321,6 +350,116 @@ struct CaptureQA {
             check(r.outcome == .started(text: "Second selection"), "same text twice is still accepted")
             settle(r.vm)
             r.vm.cleanup()
+        }
+
+        // Esc, click and scroll through the real InputDismissalRouter, with a fake warning window and fake popover.
+        // Covers the rules only; the NSEvent monitors that call the router are not exercised here.
+        final class Popover { var visible = false; var dismissed = 0; var headless = false; var headlessCancelled = 0 }
+        func routed(_ name: String, waiting: Bool = true, popover: Popover = Popover(), _ body: (Run, InputDismissalRouter, Popover) -> Void) {
+            let r = Run()
+            r.env.put("earlier clipboard")
+            r.env.appCopies("selected text", at: 400)
+            let router = InputDismissalRouter(shortcut: r.controller, hud: r.hud,
+                                              isPopoverVisible: { popover.visible },
+                                              dismissPopover: { popover.dismissed += 1; popover.visible = false },
+                                              isHeadlessActive: { popover.headless },
+                                              cancelHeadless: { popover.headlessCancelled += 1; popover.headless = false })
+            if waiting {
+                r.begin(.translate, tag: "cap-none-router-\(name)")
+                spin(0.05)
+                check(r.controller.isCapturing, "\(name): capture is waiting")
+            }
+            body(r, router, popover)
+            r.vm.cleanup()
+        }
+        // the warning raised by the cancelling click or scroll itself must survive that event and every later one
+        routed("click") { r, router, _ in
+            router.click(insidePopover: false)
+            spin(0.3)
+            check(!r.controller.isCapturing && r.presenter.warnings.count == 1, "click: the capture was cancelled with one warning")
+            check(r.hud.visible && r.hud.persistent, "click: the clipboard warning is still shown after the same event")
+            router.click(insidePopover: false); router.scroll(); spin(0.3)
+            check(r.hud.visible && r.hud.persistent, "click: and after later clicks and scrolls")
+            router.escape(); spin(0.1)
+            check(!r.hud.visible, "click: Esc dismisses the persistent warning")
+        }
+        routed("scroll") { r, router, _ in
+            router.scroll()
+            spin(0.3)
+            check(!r.controller.isCapturing && r.hud.visible && r.hud.persistent, "scroll: the clipboard warning survives the cancelling scroll")
+            router.scroll(); router.click(insidePopover: false); spin(0.3)
+            check(r.hud.visible && r.hud.persistent, "scroll: and later events")
+        }
+        routed("esc-waiting") { r, router, _ in
+            check(router.escape() == true, "esc: handled while waiting")
+            spin(0.3)
+            check(r.hud.visible && r.hud.persistent && r.presenter.warnings.count == 1, "esc: the warning from the cancelling Esc is shown")
+            check(router.escape() == true && !r.hud.visible, "esc: the next Esc dismisses it")
+            check(router.escape() == false, "esc: nothing left to handle")
+        }
+        // an ordinary passing error is still cleared by a click or a scroll
+        routed("transient", waiting: false) { r, router, _ in
+            r.hud.visible = true; r.hud.persistent = false
+            router.click(insidePopover: false); spin(0.2)
+            check(!r.hud.visible, "transient error: a click clears it")
+            r.hud.visible = true
+            router.scroll(); spin(0.2)
+            check(!r.hud.visible, "transient error: a scroll clears it")
+        }
+        // popover and headless behaviour is unchanged
+        routed("popover", waiting: false, popover: { let p = Popover(); p.visible = true; return p }()) { r, router, p in
+            router.click(insidePopover: true); spin(0.2)
+            check(p.dismissed == 0 && p.visible, "popover: a click inside keeps it")
+            router.click(insidePopover: false); spin(0.2)
+            check(p.dismissed == 1, "popover: a click outside dismisses it")
+            p.visible = true; router.scroll(); spin(0.2)
+            check(p.dismissed == 2, "popover: a scroll dismisses it")
+            p.visible = true; r.hud.visible = true; r.hud.persistent = true
+            router.click(insidePopover: false); spin(0.2)
+            check(p.dismissed == 3 && r.hud.visible, "popover: dismissing the popover leaves a persistent warning")
+            p.headless = true
+            check(router.escape() == true && p.headlessCancelled == 1, "esc: cancels a headless polish first")
+        }
+
+        // The banner reads only the current request's own side: output left by the other mode must not count
+        func note(_ vm: PopoverViewModel) -> String { vm.requestLifecycleNote }
+        func newVM() -> PopoverViewModel {
+            let vm = PopoverViewModel()
+            vm.inputText = "Check the side"
+            vm.selectionSourceNote = CaptureNotice.source(appName: "Test")
+            AIProvider.current = .gemini
+            return vm
+        }
+        func endpoint(_ path: String) { QAConfig.endpoint = URL(string: "http://127.0.0.1:\(path)") }
+        for order in ["translate-then-polish", "polish-then-translate"] {
+            let first: (PopoverViewModel) -> Void = order == "translate-then-polish" ? { $0.runTranslate() } : { $0.runProfessionalPolishAndCopy() }
+            let second: (PopoverViewModel) -> Void = order == "translate-then-polish" ? { $0.runProfessionalPolishAndCopy() } : { $0.runTranslate() }
+
+            // first request answered; second is slow: started, not received
+            let slow = newVM()
+            endpoint("18765/echo/side-\(order)-1"); first(slow); settle(slow)
+            check(note(slow).contains("received the text"), "\(order): first request received")
+            endpoint("18765/slow/2"); second(slow); spin(0.4)
+            check(slow.isLoading || slow.isPolishing, "\(order): second request in flight")
+            check(note(slow).contains("started") && !note(slow).contains("received") && !note(slow).contains("delivery unknown"), "\(order): the old reply does not make the new request received: \(note(slow))")
+            settle(slow)
+            check(note(slow).contains("received the text"), "\(order): and it is received once its own reply arrives")
+            slow.cleanup()
+
+            // first request answered; second fails at once: delivery unknown, not received
+            let refused = newVM()
+            endpoint("18765/echo/side-\(order)-2"); first(refused); settle(refused)
+            endpoint("1/refused"); second(refused); settle(refused)
+            check(note(refused).contains("delivery unknown") && !note(refused).contains("received") && !note(refused).contains("Not sent"), "\(order): an immediate failure is delivery unknown, not received: \(note(refused))")
+            refused.cleanup()
+
+            // first request failed; second slow: started, not delivery unknown
+            let failedFirst = newVM()
+            endpoint("1/refused"); first(failedFirst); settle(failedFirst)
+            check(note(failedFirst).contains("delivery unknown"), "\(order): first request failed")
+            endpoint("18765/slow/2"); second(failedFirst); spin(0.4)
+            check(note(failedFirst).contains("started") && !note(failedFirst).contains("delivery unknown") && !note(failedFirst).contains("received"), "\(order): an old error does not mark the new request failed: \(note(failedFirst))")
+            failedFirst.cleanup()
         }
 
         print("SUMMARY \(total - fails)/\(total)")
