@@ -274,8 +274,10 @@ final class ShortcutController {
             lastOutcome = .started(text: text)
         case .noSelection:
             openManual(notice: copySent ? CaptureNotice.noText : nil, anchor: anchor)
+            if copySent { warnUnusedCopy(anchor: anchor) }
         case .noChange:
             openManual(notice: CaptureNotice.noChange, anchor: anchor)
+            warnUnusedCopy(anchor: anchor)
         case .uncertain(.focusUnavailable):
             openManual(notice: CopyUncertainty.focusUnavailable.userMessage, anchor: anchor)
         case .uncertain(.focusMonitoringUnavailable):
@@ -286,6 +288,11 @@ final class ShortcutController {
             lastOutcome = .warning(message)
             presenter?.showWarning(message, near: anchor, persistent: copySent)
         }
+    }
+
+    /// The text box's own note is lost with the box, so the clipboard advice is also kept in the warning window.
+    private func warnUnusedCopy(anchor: NSRect) {
+        presenter?.showWarning(CaptureNotice.unusedCopyAdvice, near: anchor, persistent: true)
     }
 
     private func openManual(notice: String?, anchor: NSRect) {
@@ -808,6 +815,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard panel.isVisible else { return }
         panel.allowKeyForInput = false
         panel.orderOut(nil)
+        SelectionOverlayController.shared.keepClear(of: nil)
         currentAnchorRect = nil
         viewModel.resetToEmptyState()
     }
@@ -981,6 +989,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         panel.setFrame(NSRect(x: round(originX), y: round(originY), width: panelWidth, height: panelHeight), display: true, animate: false)
+        SelectionOverlayController.shared.keepClear(of: panel.frame)
     }
 
     private struct SelectionCapture {

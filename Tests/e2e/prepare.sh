@@ -39,6 +39,23 @@ sub("InPlaceTextReplacer.swift", "let writeResult = AXUIElementSetAttributeValue
 sub("InPlaceTextReplacer.swift", "let deadline = Date().addingTimeInterval(timeout)",
     "if let fake = QAAX.fake { return completion(fake.effects.removeFirst()) }\n        let deadline = Date().addingTimeInterval(timeout)", 1)
 sub("InPlaceTextReplacer.swift", "guard postCommandV() else", "guard QAAX.fake?.paste() ?? false else", 1)
+# No window is ever put on screen and no app is activated; "shown" is only recorded, so the real AppDelegate
+# dismissal paths and the real warning controller can run in a harness.
+sub("main.swift", "NSApp.activate(ignoringOtherApps: true)", "do {}")
+sub("main.swift", "private lazy var shortcutController", "lazy var shortcutController", 1)
+sub("main.swift", "private lazy var inputRouter", "lazy var inputRouter", 1)
+sub("main.swift", "final class InlinePopoverPanel: NSPanel {\n", "final class InlinePopoverPanel: NSPanel {\n"
+    "    var qaShown = false\n    override var isVisible: Bool { qaShown }\n"
+    "    override func orderFrontRegardless() { qaShown = true }\n"
+    "    override func makeKeyAndOrderFront(_ sender: Any?) { qaShown = true }\n"
+    "    override func orderOut(_ sender: Any?) { qaShown = false }\n", 1)
+sub("SelectionOverlayController.swift", "final class TransientErrorHUDPanel: NSPanel {\n",
+    "final class TransientErrorHUDPanel: NSPanel {\n    var qaShown = false\n", 1)
+sub("SelectionOverlayController.swift", "hudPanel.orderFrontRegardless()", "hudPanel.qaShown = true", 1)
+sub("SelectionOverlayController.swift", "overlayPanel?.orderFrontRegardless()", "do {}", 1)
+sub("SelectionOverlayController.swift", "errorHUDPanel?.isVisible ?? false", "errorHUDPanel?.qaShown ?? false", 1)
+sub("SelectionOverlayController.swift", "private var errorHUDPanel", "var errorHUDPanel", 1)
+sub("SelectionOverlayController.swift", "private var hudModel", "var hudModel", 1)
 (out / "QAReplacement.swift").write_text('''#if !GLOSSA_NO_SYSTEM_KEYCHAIN
 #error("Build the e2e harness with -D GLOSSA_NO_SYSTEM_KEYCHAIN")
 #endif

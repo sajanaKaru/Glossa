@@ -93,8 +93,8 @@ struct UserGuideView: View {
                         iconColor: .purple,
                         title: selectedLanguage == .english ? "3. Professional Rewrite & Auto-Copy" : "3. වෘත්තීය ඉංග්‍රීසි සංස්කරණය සහ පිටපත් කිරීම",
                         description: selectedLanguage == .english
-                            ? "Draft an email, PR, or Slack message and press Option+Shift+R (or click 'Make Professional'). Glossa fixes all grammatical errors, refines workplace tone, and automatically copies the polished sentence to your clipboard."
-                            : "ඔබ ලියූ ඉංග්‍රීසි වාක්‍යයක් තෝරා Option+Shift+R ඔබන්න. Glossa මඟින් ව්‍යාකරණ දෝෂ නිවැරදි කර, පැහැදිලි වෘත්තීය මට්ටමේ වාක්‍යයක් සකසා ක්ෂණිකව Clipboard එකට Copy කර දෙනු ඇත.",
+                            ? "Draft an email, PR, or Slack message and press Option+Shift+R (or click 'Make Professional'). Glossa fixes grammar and refines workplace tone, then copies the result to your clipboard, replacing what was there, unless you copied something else while it was working. With auto-replace on, it replaces the selection instead where it safely can."
+                            : "ඔබ ලියූ ඉංග්‍රීසි වාක්‍යයක් තෝරා Option+Shift+R ඔබන්න. Glossa මඟින් ව්‍යාකරණ දෝෂ නිවැරදි කර, පැහැදිලි වෘත්තීය මට්ටමේ වාක්‍යයක් සකසා Clipboard එකට Copy කරයි (එහි කලින් තිබූ දේ මැකී යයි). එය වැඩ කරන අතරතුර ඔබ වෙනත් දෙයක් Copy කළහොත් ප්‍රතිඵලය Copy නොකරයි. Auto-replace සක්‍රිය නම්, ආරක්ෂිතව කළ හැකි විට, ඒ වෙනුවට තේරූ පෙළ කෙලින්ම ප්‍රතිස්ථාපනය කරයි.",
                         shortcuts: [
                             ["⌥", "⇧", "R"],
                             ["⌥", "Return"]

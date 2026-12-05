@@ -150,7 +150,9 @@ struct TransientErrorHUDView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .frame(minWidth: 260, maxWidth: 420)
+        // A fixed width: with a range, the window's minimum height was computed for the narrowest width and
+        // the window grew after it had been placed.
+        .frame(width: Self.width)
         .background(
             VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -183,6 +185,22 @@ final class SelectionOverlayController {
     /// messages do not remove it; they are added below it.
     private(set) var isPersistentWarningVisible = false
     private var hudModel = WarningHUDModel()
+    private var hudTarget = NSRect.zero
+    /// The popover's frame while it is open; the warning window stays off it.
+    private var popoverFrame: NSRect?
+
+    /// Called whenever the popover is placed, resized or closed. A visible warning moves out of its way.
+    func keepClear(of frame: NSRect?) {
+        popoverFrame = frame
+        guard frame != nil, let hudPanel = errorHUDPanel else { return }
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(hudTarget) }) ?? NSScreen.main
+        place(hudPanel, size: hudPanel.frame.size, in: screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900))
+    }
+
+    private func place(_ panel: NSPanel, size: NSSize, in visibleFrame: NSRect) {
+        let origin = WarningPlacement.origin(size: size, near: hudTarget, avoiding: popoverFrame, visible: visibleFrame)
+        panel.setFrame(NSRect(origin: CGPoint(x: round(origin.x), y: round(origin.y)), size: size), display: true)
+    }
 
     // MARK: - Overlay Management
     func showOverlay(at rect: NSRect) {
@@ -244,19 +262,8 @@ final class SelectionOverlayController {
             }
         ))
 
-        var originX = targetRect.origin.x + (targetRect.width - hudSize.width) / 2.0
-        var originY = targetRect.origin.y - hudSize.height - margin
-
-        // If below screen bottom edge, place above the selection
-        if originY < visibleFrame.minY {
-            originY = targetRect.origin.y + targetRect.height + margin
-        }
-
-        // Clamp within visible screen boundaries
-        originX = min(max(originX, visibleFrame.minX + margin), visibleFrame.maxX - hudSize.width - margin)
-        originY = min(max(originY, visibleFrame.minY + margin), visibleFrame.maxY - hudSize.height - margin)
-
-        hudPanel.setFrame(NSRect(origin: CGPoint(x: round(originX), y: round(originY)), size: hudSize), display: true)
+        hudTarget = targetRect
+        place(hudPanel, size: hudSize, in: visibleFrame)
         hudPanel.orderFrontRegardless()
 
         if persistent { return }

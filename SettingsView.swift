@@ -292,7 +292,7 @@ public struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Auto-replace selected text on Polish")
                             .font(.system(size: 12, weight: .medium))
-                        Text("Directly replaces selection in target app without popover")
+                        Text("Replaces in place; popover or message if it can't")
                             .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
                     }

@@ -116,7 +116,7 @@ The numbered steps are for a real Mac. **None of them was run for this report**,
 
 ## Limits that could not be confirmed
 
-- **Focus swap with no event** (Medium, open): a field change that raises no event and reverses within 10 ms is accepted. Test asserts it with fakes. Steps on a real app are not reliably repeatable by hand.
+- **Focus swap with no event** (Medium, open): a field change that raises no event and reverses between two focus reads (before ⌘C, first observed clipboard change, evaluation) is accepted. Test asserts it with fakes. Steps on a real app are not reliably repeatable by hand.
 - **Browser pages** (unknown, open): switch fields inside a web page right after the shortcut, in Safari, Chrome and Firefox. Whether the move is reported is unverified. Zero-length web selection ranges are not length-checked (Source).
 - **Check then write is not atomic** (part of A1): not reproducible on demand.
 - **Clipboard managers** that re-write entries may make auto-copy skip (Source).

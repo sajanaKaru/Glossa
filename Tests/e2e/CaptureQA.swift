@@ -680,6 +680,89 @@ struct CaptureQA {
             check(advice.allSatisfy { !scrollSizes([$0]).scrolls }, "each warning alone fits without scrolling")
         }
 
+        // Late-copy advice survives the real AppDelegate dismissal and the manual submit calls. Windows are never shown.
+        do {
+            _ = NSApplication.shared
+            let overlay = SelectionOverlayController.shared
+            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let anchor = NSRect(x: screen.midX, y: screen.midY, width: 20, height: 20)
+            let advice = CaptureNotice.unusedCopyAdvice
+            check(advice.contains("later") && advice.contains("sensitive"), "the advice warns of a late arrival")
+
+            func open(_ name: String, _ setup: (CaptureEnv) -> Void) -> (AppDelegate, CaptureEnv) {
+                overlay.hideErrorHUD()
+                let app = AppDelegate()
+                app.panel = InlinePopoverPanel(contentRect: NSRect(x: 0, y: 0, width: 380, height: 140))
+                let env = CaptureEnv()
+                env.put("earlier clipboard")
+                setup(env)
+                AIProvider.current = .gemini
+                QAConfig.endpoint = URL(string: "http://127.0.0.1:18765/echo/cap-none-advice-\(name)")
+                app.shortcutController.beginCopy(env: env, mode: .translate, appName: "Test", anchor: anchor, isTrusted: true)
+                wait { app.shortcutController.lastOutcome != nil }
+                spin(0.2)
+                check(app.panel.isVisible && app.viewModel.isManualInputMode && !app.viewModel.manualInputNotice.isEmpty,
+                      "\(name): the text box opens with its note")
+                check(overlay.isErrorHUDVisible && overlay.isPersistentWarningVisible && overlay.hudModel.advice == [advice],
+                      "\(name): the advice is also a persistent warning: \(overlay.hudModel.advice)")
+                if let hud = overlay.errorHUDPanel {
+                    let measured = TransientErrorHUDView.layout(messages: overlay.hudModel.entries, maxHeight: WarningHUDModel.maxHeight).height
+                    check(abs(hud.frame.height - measured) <= 1, "\(name): the window keeps its measured height: \(hud.frame.height) vs \(measured)")
+                    check(!hud.frame.intersects(app.panel.frame), "\(name): the warning does not cover the text box: \(hud.frame) \(app.panel.frame)")
+                } else {
+                    check(false, "\(name): warning window exists")
+                }
+                return (app, env)
+            }
+            func stays(_ name: String) {
+                check(overlay.isErrorHUDVisible && overlay.hudModel.advice == [advice], "\(name): the advice is still up")
+            }
+            let kinds: [(String, (CaptureEnv) -> Void)] = [("nochange", { _ in }), ("empty", { $0.appCopies("   ") })]
+            for (kind, setup) in kinds {
+                for (event, act) in [("click", { (app: AppDelegate) in app.inputRouter.click(insidePopover: false) }),
+                                     ("scroll", { (app: AppDelegate) in app.inputRouter.scroll() }),
+                                     ("shortcut-again", { (app: AppDelegate) in app.triggerInstantAction(mode: .translate) })] {
+                    let (app, _) = open("\(kind)-\(event)", setup)
+                    act(app)
+                    spin(0.3)
+                    check(!app.panel.isVisible && app.viewModel.manualInputNotice.isEmpty, "\(kind) \(event): the box and its note are gone")
+                    stays("\(kind) \(event)")
+                }
+                for mode in [ActionTriggerMode.translate, .rewrite] {
+                    let (app, _) = open("\(kind)-submit-\(mode)", setup)
+                    app.viewModel.inputText = "typed by hand"
+                    QAConfig.endpoint = URL(string: "http://127.0.0.1:18765/echo/cap-ok-manual-submit")
+                    if mode == .translate { app.viewModel.runTranslate() } else { app.viewModel.copiesPolishResultAutomatically = false; app.viewModel.runProfessionalPolishAndCopy() }
+                    settle(app.viewModel)
+                    check(!app.viewModel.outputText.isEmpty || !app.viewModel.polishedOutputText.isEmpty, "\(kind) submit \(mode): the typed text was sent")
+                    stays("\(kind) submit \(mode)")
+                    app.viewModel.cleanup()
+                    app.dismissPopover()
+                    stays("\(kind) close after submit \(mode)")
+                }
+                let (app, _) = open("\(kind)-esc", setup)
+                check(app.inputRouter.escape() && !overlay.isErrorHUDVisible && app.panel.isVisible, "\(kind): the first Esc dismisses the warning")
+                check(app.inputRouter.escape() && !app.panel.isVisible, "\(kind): the second Esc closes the text box")
+            }
+            // A popover opened while a warning is up pushes it out of the way
+            let (app, _) = open("move", { _ in })
+            app.dismissPopover()
+            if let hud = overlay.errorHUDPanel {
+                app.showManualInput(near: NSRect(x: hud.frame.midX, y: hud.frame.maxY + 8, width: 20, height: 20))
+                check(!hud.frame.intersects(app.panel.frame), "a later popover moves the warning aside: \(hud.frame) \(app.panel.frame)")
+            }
+            app.dismissPopover()
+            overlay.hideErrorHUD()
+
+            // Placement alone, including screen edges
+            let visible = NSRect(x: 0, y: 0, width: 1440, height: 900), size = NSSize(width: 390, height: 120)
+            for (x, y) in [(700.0, 450.0), (5.0, 5.0), (1430.0, 890.0), (700.0, 30.0), (700.0, 880.0)] {
+                let popover = NSRect(x: min(max(x - 190, 8), 1052), y: min(max(y - 188, 8), 712), width: 380, height: 180)
+                let frame = NSRect(origin: WarningPlacement.origin(size: size, near: NSRect(x: x, y: y, width: 10, height: 10), avoiding: popover, visible: visible), size: size)
+                check(visible.contains(frame) && !frame.intersects(popover), "placement at \(x),\(y): \(frame) clear of \(popover)")
+            }
+        }
+
         // KNOWN LIMITS, asserted so the bug report rests on a reproduction rather than on reading the source
         do {
             let r = Run()

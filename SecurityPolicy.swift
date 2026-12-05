@@ -456,6 +456,10 @@ enum CaptureNotice {
 
     static let noChange = "Nothing was copied, so nothing was sent. If you had text selected, a late copy can still land on your clipboard at any time, and a later shortcut could mistake it for a new one. If the text is sensitive or must be exact, type or paste it below."
 
+    /// Persistent warning beside the text box when ⌘C was sent and nothing usable came back. The box and its note
+    /// go away on a click, scroll or submit, while the copy may still be on its way.
+    static let unusedCopyAdvice = "Nothing was sent from that copy. Your selection may still reach your clipboard later, and a later shortcut could mistake it for a new copy. Glossa will not remove it; clear your clipboard yourself if the text is sensitive."
+
     /// The clipboard changed after ⌘C but held no text. That change need not be our copy.
     static let noText = "The clipboard changed but held no text, so nothing was sent. That change may not have been your copy: your selection can still arrive later. If the text is sensitive or must be exact, type or paste it below."
 }
@@ -580,6 +584,33 @@ struct WarningHUDModel {
     /// How long a passing message stays: at least 3.5 s, longer for long text, at most 12 s.
     static func displaySeconds(for message: String) -> Double {
         min(max(3.5, Double(message.count) / 15), 12)
+    }
+}
+
+/// Where the warning window goes: below the selection, else above it, and never over the popover if there is room.
+enum WarningPlacement {
+    static func origin(size: NSSize, near target: NSRect, avoiding popover: NSRect?, visible: NSRect, margin: CGFloat = 8) -> NSPoint {
+        func clamped(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+            NSPoint(x: min(max(x, visible.minX + margin), visible.maxX - size.width - margin),
+                    y: min(max(y, visible.minY + margin), visible.maxY - size.height - margin))
+        }
+        let centred = target.midX - size.width / 2
+        var y = target.minY - size.height - margin
+        if y < visible.minY { y = target.maxY + margin }
+        let preferred = clamped(centred, y)
+        guard let popover, NSRect(origin: preferred, size: size).intersects(popover) else { return preferred }
+        let beside = popover.maxY - size.height
+        let candidates = [
+            NSPoint(x: popover.midX - size.width / 2, y: popover.minY - size.height - margin),
+            NSPoint(x: popover.midX - size.width / 2, y: popover.maxY + margin),
+            NSPoint(x: popover.maxX + margin, y: beside),
+            NSPoint(x: popover.minX - size.width - margin, y: beside),
+        ]
+        for candidate in candidates {
+            let fitted = clamped(candidate.x, candidate.y)
+            if !NSRect(origin: fitted, size: size).intersects(popover) { return fitted }
+        }
+        return preferred
     }
 }
 
