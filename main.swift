@@ -437,7 +437,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         self?.dismissPopover()
                     }
                 }
-            } else if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && (self?.panel.isVisible == true) && (self?.viewModel.needsSendConfirmation == false) { // Option + Return to polish
+            } else if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && (self?.panel.isVisible == true) { // Option + Return to polish
                 DispatchQueue.main.async {
                     self?.viewModel.runProfessionalPolishAndCopy()
                 }
@@ -467,7 +467,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.triggerInstantAction(mode: .rewrite)
                 return nil
             }
-            if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && !self.viewModel.needsSendConfirmation { // Option + Return
+            if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) { // Option + Return
                 self.viewModel.runProfessionalPolishAndCopy()
                 return nil
             }
@@ -580,7 +580,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        viewModel.$needsSendConfirmation
+        viewModel.$selectionSourceNote
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updatePopoverSize()
@@ -663,6 +663,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Read-only, unverifiable or copied selections fall through to the standard popover dialog
 
+        if let reason = captureResult.uncertainty {
+            // The copied text could not be trusted: say so and send nothing
+            SelectionOverlayController.shared.showErrorHUD(message: reason.userMessage, near: captureResult.bounds)
+            return
+        }
+
         if let text = captureResult.text, !text.isEmpty {
             // Selected text found
             viewModel.isManualInputMode = false
@@ -672,10 +678,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             positionPanel(anchoredTo: captureResult.bounds, desiredHeight: 140)
             panel.orderFrontRegardless()
 
-            if captureResult.requiresConfirmation {
-                // Text came from a simulated copy: nothing is sent until the user clicks.
-                viewModel.needsSendConfirmation = true
-            } else if mode == .rewrite {
+            if let app = captureResult.copiedFromApp {
+                viewModel.selectionSourceNote = "Selection copied from \(app)"
+            }
+            if mode == .rewrite {
                 viewModel.runProfessionalPolishAndCopy()
             } else {
                 viewModel.runTranslate()
@@ -804,8 +810,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var bounds: NSRect
         /// Set only when the selection was read through Accessibility and can be re-verified.
         var target: ReplacementTarget?
-        /// True when the text came from a simulated Cmd+C.
-        var requiresConfirmation = false
+        /// Set when the text came from a simulated Cmd+C: the name of the app it was copied from.
+        var copiedFromApp: String?
+        /// Set when the simulated copy could not be trusted. Nothing may be sent.
+        var uncertainty: CopyUncertainty?
+        var wasCopied: Bool { copiedFromApp != nil }
     }
 
     /// Captures selected text and converts its AX screen bounds to AppKit desktop coordinates
@@ -879,54 +888,78 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                role: role,
                subrole: subrole,
                selectedRangeLength: focusedElement.flatMap { InPlaceTextReplacer.selectedRange(of: $0)?.length }
-           ),
-           let copied = copySelectedTextViaSyntheticCommandC() {
-            capture.text = copied
-            capture.requiresConfirmation = true
+           ) {
+            let appName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "the front app"
+            let environment = LiveCopyEnvironment(
+                focusedElement: focusedElement,
+                reliableSelectionLength: SyntheticCopyPolicy.reliableLength(
+                    role: role,
+                    rangeLength: focusedElement.flatMap { InPlaceTextReplacer.selectedRange(of: $0)?.length }
+                )
+            )
+            switch SyntheticCopyCapture.capture(environment) {
+            case .text(let copied):
+                capture.text = copied
+                capture.copiedFromApp = appName
+            case .noSelection:
+                break
+            case .uncertain(let reason):
+                capture.uncertainty = reason
+            }
         }
 
         return capture
     }
+}
 
-    /// Simulates Cmd+C to capture highlighted text, then puts the previous clipboard back.
-    private func copySelectedTextViaSyntheticCommandC() -> String? {
-        let pasteboard = NSPasteboard.general
-        let previousItems = ClipboardGuard.snapshot(of: pasteboard)
-        let initialChangeCount = pasteboard.changeCount
+/// The real keyboard, front app and Accessibility behind `SyntheticCopyCapture`.
+final class LiveCopyEnvironment: CopyEnvironment {
+    let pasteboard = NSPasteboard.general
+    let reliableSelectionLength: Int?
+    private let focusedElement: AXUIElement?
+    private let startedAt = DispatchTime.now()
 
+    init(focusedElement: AXUIElement?, reliableSelectionLength: Int?) {
+        self.focusedElement = focusedElement
+        self.reliableSelectionLength = reliableSelectionLength
+    }
+
+    func target() -> TargetState {
+        let current = InPlaceTextReplacer.currentFocusedElement()
+        let isSame: Bool
+        switch (focusedElement, current) {
+        case (nil, nil): isSame = true
+        case let (before?, now?): isSame = CFEqual(before, now)
+        default: isSame = false
+        }
+        return TargetState(
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            isSameFocusedElement: isSame,
+            selectedText: nil,
+            selectedRange: focusedElement.flatMap { InPlaceTextReplacer.selectedRange(of: $0) }
+        )
+    }
+
+    func postCopy() -> Bool {
         let source = CGEventSource(stateID: .combinedSessionState)
         let cKeyCode: CGKeyCode = 8 // kVK_ANSI_C
-
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: cKeyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: cKeyCode, keyDown: false) else {
-            return nil
+            return false
         }
-
         keyDown.flags = .maskCommand
         keyUp.flags = []
-
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
+        return true
+    }
 
-        // Poll pasteboard for up to 150ms (15 iterations x 10ms)
-        var copiedString: String? = nil
-        for _ in 0..<15 {
-            usleep(10_000)
-            if pasteboard.changeCount != initialChangeCount {
-                // Skip entries a password manager marked as concealed
-                let isConcealed = pasteboard.types?.contains(ClipboardGuard.concealedType) ?? false
-                if !isConcealed, let str = pasteboard.string(forType: .string) {
-                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        copiedString = trimmed
-                    }
-                }
-                ClipboardGuard.restore(previousItems, to: pasteboard)
-                break
-            }
-        }
+    func pause(milliseconds: Int) {
+        usleep(UInt32(milliseconds) * 1_000)
+    }
 
-        return copiedString
+    func elapsedMilliseconds() -> Int {
+        Int((DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000)
     }
 }
 
@@ -950,8 +983,8 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var polishedCopied: Bool = false
     @Published var polishErrorMessage: String = ""
     @Published var activeTriggerMode: ActionTriggerMode = .translate
-    /// Set when the text came from a simulated copy and has not been sent yet.
-    @Published var needsSendConfirmation: Bool = false
+    /// Set when the text came from a simulated copy, for example "Selection copied from Safari".
+    @Published var selectionSourceNote: String = ""
     var copiesPolishResultAutomatically: Bool = true
 
     // Backward compatibility aliases
@@ -1109,13 +1142,12 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         polishedCopied = false
         polishErrorMessage = ""
         activeTriggerMode = .translate
-        needsSendConfirmation = false
+        selectionSourceNote = ""
         copiesPolishResultAutomatically = true
     }
 
     func runTranslate() {
         guard !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        needsSendConfirmation = false
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
         cancelInFlightTask()
@@ -1279,7 +1311,6 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     func runProfessionalPolishAndCopy() {
         guard !isPolishing, !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
-        needsSendConfirmation = false
         cancelPolishTask()
 
         let provider = AIProvider.current
@@ -1961,33 +1992,12 @@ struct InlinePopoverView: View {
                 }
             }
 
-            // Confirmation before sending text obtained by a simulated copy
-            if vm.needsSendConfirmation {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Check the copied text. Nothing has been sent yet.")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.secondary)
-                    ScrollView(.vertical, showsIndicators: true) {
-                        Text(vm.inputText)
-                            .font(.system(size: 12))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: 60)
-                    Button(vm.activeTriggerMode == .rewrite
-                           ? "Send to \(vm.activeProvider.displayName) & Polish"
-                           : "Send to \(vm.activeProvider.displayName) & Translate") {
-                        if vm.activeTriggerMode == .rewrite {
-                            vm.runProfessionalPolishAndCopy()
-                        } else {
-                            vm.runTranslate()
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-                .padding(8)
-                .background(Color.secondary.opacity(0.08))
-                .cornerRadius(8)
+            // Where the text came from and where it went; the clipboard cannot prove who wrote it
+            if !vm.selectionSourceNote.isEmpty {
+                Text("\(vm.selectionSourceNote) · sent to \(vm.activeProvider.displayName) · Esc to cancel")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             // Preserved Sinhala Translation Card
@@ -2047,7 +2057,7 @@ struct InlinePopoverView: View {
             }
 
             // Action Bar: Make Professional Button
-            if !vm.needsSendConfirmation && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 HStack {
                     Button(action: {
                         vm.runProfessionalPolishAndCopy()
@@ -2205,9 +2215,7 @@ struct InlinePopoverView: View {
 
             // Subdued Hint
             HStack {
-                Text(vm.needsSendConfirmation
-                    ? "Esc to dismiss"
-                    : vm.isManualInputMode && vm.outputText.isEmpty && vm.polishedOutputText.isEmpty
+                Text(vm.isManualInputMode && vm.outputText.isEmpty && vm.polishedOutputText.isEmpty
                     ? (vm.activeTriggerMode == .rewrite ? "Press ↵ to polish • Esc to dismiss" : "Press ↵ to translate • ⌥↵ to polish • Esc to dismiss")
                     : "⌥↵ to polish • Click text to copy • Esc to dismiss")
                     .font(.system(size: 9.5))

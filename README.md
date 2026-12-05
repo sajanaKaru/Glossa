@@ -113,7 +113,7 @@ Glossa requires **Accessibility** permissions to capture selected text across th
 > **Note on Privacy**
 > - **What Glossa watches**: while it is running, it observes key presses system-wide to recognise its shortcuts, `Esc` and `⌥Return`, and observes mouse clicks and scrolling to close its popover. Key presses are compared and discarded; they are not logged, stored or sent anywhere.
 > - **When text is read**: only when you trigger a shortcut or menu action. Password fields are skipped.
-> - **Apps that hide the selection**: Glossa may simulate `⌘C` to read it, restores your previous clipboard, and shows you the text. It is sent only after you click.
+> - **Apps that hide the selection**: Glossa may simulate `⌘C` to read it and restores your previous clipboard. If the copy is fresh and the front app, field and selection did not change, the text is sent right away; the popover shows the source app and provider, and `Esc` cancels. Otherwise nothing is sent and you see a message. macOS does not say which app wrote the clipboard, so another program writing to it at that moment could be mistaken for your selection.
 > - **What is sent**: the text you act on goes to the AI provider you selected, using your own API key.
 > - **Clipboard**: automatically copied results stay on this Mac and are marked so clipboard managers can ignore them.
 

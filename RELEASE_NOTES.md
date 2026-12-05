@@ -7,7 +7,7 @@
 - **Auto-replace checks its target**: the frontmost app, focused element and selected text are re-checked right before replacing. If anything changed, the result goes to the clipboard instead.
 - **No partial replacements**: a polish reply is used only if the provider reports a clean finish. Control characters are removed from it.
 - **No more key import**: Glossa no longer reads another app's API key store. If you never entered a Groq key yourself, clear it in Settings and add your own.
-- **Simulated copy**: password fields are skipped, your clipboard is restored, and copied text is sent only after you click.
+- **Simulated copy**: password fields are skipped and your clipboard is restored. See "Shortcut without a click" under Changed for when copied text is sent.
 - **Network and errors**: no disk cache or cookies, no cross-origin redirects, and fixed error messages in place of raw provider text.
 - **API keys**: format is checked before a key is sent anywhere. Keys are saved as non-synchronizable; the this-device-only class is requested but has no effect until the app has a Developer ID signature.
 - **Release script**: refuses to overwrite a published version unless `--overwrite-published` is given.
@@ -23,7 +23,7 @@
 - **Gemini models**: retired models are removed from the picker. It now offers `gemini-3.5-flash-lite` (default), `gemini-3.6-flash`, `gemini-3.8-flash` and `gemini-3.1-flash-lite`; a saved retired selection moves to the default.
 - **`gemini-3.8-flash`**: gets more time and room to answer. If it still times out or hits the length limit, Glossa says so and suggests another choice. It can be slow.
 - **Gemini errors**: the provider's error code (such as `RESOURCE_EXHAUSTED`) is shown and logged, and quota errors are explained.
-- **Password managers**: when the clipboard held a concealed or temporary entry, Glossa no longer writes it back after copying or pasting, so it cannot outlive the manager's auto-clear. The clipboard is left empty.
+- **Password managers**: when the clipboard held an entry marked concealed or temporary, Glossa no longer writes it back after copying or pasting, so it cannot outlive the manager's auto-clear. This includes entries that declare the marker without any data. The clipboard is left empty. An entry that is not marked is restored like any other.
 - **Settings**: reopening the window no longer shows messages from the last time.
 
 ### Expected after upgrading
@@ -33,7 +33,9 @@
 - The app is still ad-hoc signed with an identifier-only requirement, so another local program could sign itself with the same identifier. Closing this needs a Developer ID certificate and notarization.
 
 ### Changed
-- In apps that do not expose the selection through Accessibility, you now confirm the copied text before it is sent, and auto-replace is not used there.
+- **Shortcut without a click**: in apps that do not expose the selection through Accessibility, translate and polish start right away, with no extra click, when the simulated copy gives one fresh result while the front app, focused field and selection stay the same. The popover says which app the text came from, which provider it went to, and that Esc cancels. Auto-replace is still not used on copied text.
+- **When Glossa does not send**: if the copy looks untrustworthy (it arrived late, another app or field took focus, the selection or clipboard changed again, the length does not match, or the clipboard holds a protected item), nothing is sent and a message says why. Secure fields and a known-empty selection stay blocked as before.
+- **Limits of the check**: macOS does not tell which app wrote the clipboard. Another program writing to it within about 0.2 s of the copy, or in apps and web pages that give no selection details to compare with, can still be mistaken for your selection and sent. A copy that lands after the short wait may leave the selected text on the clipboard. A password-manager entry on the clipboard before the shortcut is dropped, not restored. Not tested yet in real apps, with real providers or with real clipboard managers.
 - Auto-replace no longer leaves the polished text on the clipboard when the replacement is confirmed.
 - A polish reply cut off at the length limit is now reported as an error instead of being shown or copied.
 

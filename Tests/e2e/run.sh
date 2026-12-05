@@ -20,9 +20,18 @@ sleep 1
 swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/StreamQA.swift" -o "${OUT}/glossa-qa-stream"
 swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/TranslateQA.swift" -o "${OUT}/glossa-qa-translate"
 swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/ModelQA.swift" -o "${OUT}/glossa-qa-models"
+swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/CaptureQA.swift" -o "${OUT}/glossa-qa-capture"
 "${OUT}/glossa-qa-stream" 2>"${OUT}/app.log"
 "${OUT}/glossa-qa-translate" 2>>"${OUT}/app.log"
 "${OUT}/glossa-qa-models" 2>>"${OUT}/app.log"
+"${OUT}/glossa-qa-capture" 2>>"${OUT}/app.log"
+# Shortcut capture: copies that cannot be trusted must never reach the provider; accepted ones must, once each
+if grep -q '^HIT echo/cap-none' "${OUT}/server-18765.log"; then echo "FAIL: an untrusted copy was sent to the provider"; exit 1; fi
+for tag in cap-ok-translate cap-ok-polish cap-ok-repeat1 cap-ok-repeat2 cap-ok-repeat3; do
+    n=$(grep -c "^HIT echo/${tag} " "${OUT}/server-18765.log" || true)
+    if [ "${n}" != "1" ]; then echo "FAIL: ${tag} reached the provider ${n} times, expected 1"; exit 1; fi
+done
+echo "Capture checks: accepted copies sent once each, untrusted copies never sent"
 # N3: the app's own log lines carry status and code only, never provider prose
 grep -c '\[Glossa\]' "${OUT}/app.log" | sed 's/^/App log lines checked: /'
 if grep '\[Glossa\]' "${OUT}/app.log" | grep -E 'PRIVATE-USER-TEXT|wxyz|exceeded your|Incorrect API key'; then

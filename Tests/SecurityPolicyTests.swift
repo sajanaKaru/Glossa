@@ -37,6 +37,9 @@ struct SecurityPolicyTests {
         connectionCheck()
         groqModels()
         providerStreamShapes()
+        copyVerdicts()
+        copyCapture()
+        declaredMarkers()
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -84,8 +87,8 @@ struct SecurityPolicyTests {
         expect(!mayCopy(role: "AXTextArea", length: 0), "editor with only a caret is not copied")
         expect(!mayCopy(role: "AXComboBox", length: 0), "combo box with only a caret is not copied")
         expect(mayCopy(role: "AXTextArea", length: 12), "real selection may be copied")
-        expect(mayCopy(role: "AXWebArea", length: 0), "web area ranges are unreliable (confirmation still applies)")
-        expect(mayCopy(role: nil, length: nil), "apps without Accessibility info (confirmation still applies)")
+        expect(mayCopy(role: "AXWebArea", length: 0), "web area ranges are unreliable, so a web area may be copied")
+        expect(mayCopy(role: nil, length: nil), "apps without Accessibility info may be copied")
     }
 
     // MARK: - L1
@@ -484,5 +487,200 @@ struct SecurityPolicyTests {
         let groq = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"x_groq\":{\"id\":\"req_1\"}}"
         expect(accumulate([delta("Ok."), groq, "data: [DONE]"]).isCleanCompletion, "Groq final chunk is clean")
         expect(accumulate([delta("Ok."), finish("stop"), "data: {\"choices\":[],\"usage\":{\"total_tokens\":9}}", "data: [DONE]"]).isCleanCompletion, "usage chunk is ignored")
+    }
+    // MARK: - Shortcut without a confirmation click: verdicts
+
+    static func copyVerdicts() {
+        func verdict(_ change: (inout CopyAttempt) -> Void = { _ in }) -> CopyVerdict {
+            var attempt = CopyAttempt()
+            change(&attempt)
+            return CopyPolicy.evaluate(attempt)
+        }
+        expect(verdict() == .accept("Hello world"), "a fresh, consistent copy is accepted and trimmed")
+        expect(SyntheticCopyPolicy.reliableLength(role: "AXTextArea", rangeLength: 11) == 11, "text areas report a usable length")
+        expect(SyntheticCopyPolicy.reliableLength(role: "AXTextField", rangeLength: 0) == nil, "empty range gives no length")
+        expect(SyntheticCopyPolicy.reliableLength(role: "AXWebArea", rangeLength: 11) == nil, "web content length is not trusted")
+        expect(SyntheticCopyPolicy.reliableLength(role: nil, rangeLength: 11) == nil, "unknown role gives no length")
+        expect(verdict { $0.copiedText = "  \n" } == .noSelection, "whitespace only is no selection")
+        expect(verdict { $0.copiedText = nil } == .noSelection, "a copy with no text (an image) is no selection")
+        expect(verdict { $0.clipboardChangedAfterMs = nil } == .noSelection, "no clipboard change: the old clipboard is never used as the selection")
+        expect(verdict { $0.clipboardChangedAfterMs = 200 } == .accept("Hello world"), "the freshness limit itself is allowed")
+        expect(verdict { $0.clipboardChangedAfterMs = 201 } == .uncertain(.stale), "a late clipboard change is stale")
+        expect(verdict { $0.pidAfter = 5220 } == .uncertain(.appChanged), "another app took focus while copying")
+        expect(verdict { $0.pidBefore = nil } == .uncertain(.appChanged), "unknown frontmost app")
+        expect(verdict { $0.isSameFocusedElement = false } == .uncertain(.focusChanged), "another field took focus while copying")
+        expect(verdict { $0.rangeAfter = NSRange(location: 3, length: 4) } == .uncertain(.selectionChanged), "the selection moved while copying")
+        expect(verdict { $0.rangeBefore = nil; $0.rangeAfter = NSRange(location: 0, length: 11) } == .uncertain(.selectionChanged), "a selection that appeared is a change")
+        expect(verdict { $0.changeCountNow = 8 } == .uncertain(.clipboardChangedAgain), "a second clipboard write is a concurrent writer")
+        expect(verdict { $0.hasSensitiveMarker = true } == .uncertain(.sensitiveClipboard), "a concealed or transient entry is never read")
+        expect(verdict { $0.hasSensitiveMarker = true; $0.copiedText = nil } == .uncertain(.sensitiveClipboard), "sensitive entry without readable text")
+        expect(verdict { $0.expectedLength = 11 } == .accept("Hello world"), "text length matches the selected range")
+        expect(verdict { $0.expectedLength = 40 } == .uncertain(.lengthMismatch), "text shorter than the selected range")
+        expect(verdict { $0.expectedLength = 3 } == .uncertain(.lengthMismatch), "text longer than the selected range")
+        expect(verdict { $0.copiedText = "Hello\r\nworld"; $0.expectedLength = 11 } == .accept("Hello\r\nworld"), "CRLF counts as one character")
+        expect(verdict { $0.copiedText = "Hello\u{00A0}world "; $0.expectedLength = 12 } == .accept("Hello\u{00A0}world"), "trailing spaces count toward the range")
+        for reason in CopyUncertainty.allCases {
+            expect(reason.userMessage.contains("Nothing was sent"), "\(reason) tells the user nothing was sent")
+            expect(!reason.userMessage.contains("Hello"), "\(reason) message carries no text")
+        }
+    }
+
+    // MARK: - Shortcut without a confirmation click: capture against a private clipboard
+
+    final class FakeCopyEnvironment: CopyEnvironment {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.glossa.tests.copy.\(UUID().uuidString)"))
+        var reliableSelectionLength: Int?
+        var state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: nil)
+        var clock = 0
+        var posted = 0
+        var copyAt: Int?               // when the app writes the selection; nil: the app copies nothing
+        var copy: () -> Void = {}
+        var events: [Int: () -> Void] = [:]   // clock (ms) -> something else happens
+        func target() -> TargetState { state }
+        func postCopy() -> Bool { posted += 1; return true }
+        func pause(milliseconds: Int) {
+            clock += milliseconds
+            if let copyAt, clock >= copyAt, posted > 0 { copy(); self.copyAt = nil }
+            for (at, action) in events.sorted(by: { $0.key < $1.key }) where clock >= at { action(); events[at] = nil }
+        }
+        func elapsedMilliseconds() -> Int { clock }
+        func put(_ text: String, extra: [(NSPasteboard.PasteboardType, Data)] = []) {
+            pasteboard.clearContents()
+            let item = NSPasteboardItem()
+            item.setString(text, forType: .string)
+            for (type, data) in extra { item.setData(data, forType: type) }
+            pasteboard.writeObjects([item])
+        }
+        func appCopies(_ text: String, at ms: Int = 20) { copyAt = ms; copy = { [unowned self] in self.put(text) } }
+        deinit { pasteboard.releaseGlobally() }
+    }
+
+    static func copyCapture() {
+        let rtf = NSPasteboard.PasteboardType.rtf, png = NSPasteboard.PasteboardType.png
+        let rtfData = Data("{\\rtf1 made-up}".utf8), pngData = Data([0x89, 0x50, 0x4E, 0x47])
+
+        // Translate and polish both start from the same captured text; the previous clipboard comes back whole
+        let env = FakeCopyEnvironment()
+        env.put("Invoice #2041", extra: [(rtf, rtfData), (png, pngData)])
+        env.appCopies("  Can you review the PR today?  \n")
+        expect(SyntheticCopyCapture.capture(env) == .text("Can you review the PR today?"), "selection captured and trimmed")
+        expect(env.pasteboard.string(forType: .string) == "Invoice #2041", "previous text restored")
+        expect(env.pasteboard.data(forType: rtf) == rtfData, "rich text preserved")
+        expect(env.pasteboard.data(forType: png) == pngData, "image data preserved")
+        expect(env.posted == 1, "one simulated copy")
+
+        // Stale clipboard: the app copies nothing, so the old clipboard must not become the selection
+        let stale = FakeCopyEnvironment()
+        stale.put("secret from earlier: hunter2")
+        let before = stale.pasteboard.changeCount
+        expect(SyntheticCopyCapture.capture(stale) == .noSelection, "no change means no selection")
+        expect(stale.pasteboard.changeCount == before && stale.pasteboard.string(forType: .string) == "secret from earlier: hunter2", "clipboard untouched")
+        expect(stale.clock <= 150, "the wait for a copy is bounded")
+
+        // Same text selected and copied again is still a fresh copy
+        let repeated = FakeCopyEnvironment()
+        repeated.put("old")
+        repeated.appCopies("Same sentence.")
+        expect(SyntheticCopyCapture.capture(repeated) == .text("Same sentence."), "first selection")
+        repeated.clock = 0; repeated.appCopies("Same sentence.")
+        expect(SyntheticCopyCapture.capture(repeated) == .text("Same sentence."), "the same selection again")
+        repeated.clock = 0; repeated.appCopies("A different sentence.")
+        expect(SyntheticCopyCapture.capture(repeated) == .text("A different sentence."), "a new selection replaces the old one")
+        expect(repeated.pasteboard.string(forType: .string) == "old", "clipboard restored after each capture")
+
+        // Concurrent writer after the copy: nothing is sent and their write is not overwritten
+        let race = FakeCopyEnvironment()
+        race.put("before")
+        race.appCopies("Selected text")
+        race.events[40] = { race.put("someone else copied this") }
+        expect(SyntheticCopyCapture.capture(race) == .uncertain(.clipboardChangedAgain), "a second writer is detected")
+        expect(race.pasteboard.string(forType: .string) == "someone else copied this", "the second writer's clipboard is kept")
+
+        // A password manager writes while Glossa waits
+        let manager = FakeCopyEnvironment()
+        manager.put("before")
+        manager.copyAt = 20
+        manager.copy = {
+            manager.pasteboard.clearContents()
+            let item = NSPasteboardItem()
+            item.setString("made-up-Passw0rd!", forType: .string)
+            item.setString("", forType: ClipboardGuard.concealedType)
+            manager.pasteboard.writeObjects([item])
+        }
+        expect(SyntheticCopyCapture.capture(manager) == .uncertain(.sensitiveClipboard), "a concealed entry is not used")
+        expect(manager.pasteboard.string(forType: .string) == "made-up-Passw0rd!", "the manager's entry is left for it to clear")
+
+        // Focus, app and selection changes between the key press and the copy result
+        let moved = FakeCopyEnvironment()
+        moved.put("before"); moved.appCopies("Selected text")
+        moved.events[10] = { moved.state = TargetState(frontmostPID: 5220, isSameFocusedElement: true, selectedText: nil, selectedRange: nil) }
+        expect(SyntheticCopyCapture.capture(moved) == .uncertain(.appChanged), "another app in front")
+        expect(moved.pasteboard.string(forType: .string) == "Selected text", "unclear whose copy it was: clipboard not overwritten")
+
+        let refocused = FakeCopyEnvironment()
+        refocused.put("before"); refocused.appCopies("Selected text")
+        refocused.events[10] = { refocused.state = TargetState(frontmostPID: 4101, isSameFocusedElement: false, selectedText: nil, selectedRange: nil) }
+        expect(SyntheticCopyCapture.capture(refocused) == .uncertain(.focusChanged), "another field in focus")
+
+        let reselected = FakeCopyEnvironment()
+        reselected.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 0, length: 13))
+        reselected.reliableSelectionLength = 13
+        reselected.put("before"); reselected.appCopies("Selected text")
+        reselected.events[10] = { reselected.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 4, length: 9)) }
+        expect(SyntheticCopyCapture.capture(reselected) == .uncertain(.selectionChanged), "selection moved")
+
+        let mismatch = FakeCopyEnvironment()
+        mismatch.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 0, length: 30))
+        mismatch.reliableSelectionLength = 30
+        mismatch.put("before"); mismatch.appCopies("Selected text")
+        expect(SyntheticCopyCapture.capture(mismatch) == .uncertain(.lengthMismatch), "copied text shorter than the selected range")
+
+        // A copy that arrives too late is not trusted
+        let late = FakeCopyEnvironment()
+        late.put("before"); late.appCopies("Selected text", at: 140)
+        expect(SyntheticCopyCapture.capture(late) == .text("Selected text"), "a copy inside the wait is accepted")
+        let tooLate = FakeCopyEnvironment()
+        tooLate.put("before"); tooLate.appCopies("Selected text", at: 400)
+        expect(SyntheticCopyCapture.capture(tooLate) == .noSelection, "a copy after the wait is not picked up")
+        expect(tooLate.clock <= 150, "and the wait stays bounded")
+
+        // Empty, image-only and secure-looking results
+        let image = FakeCopyEnvironment()
+        image.put("before")
+        image.copyAt = 20
+        image.copy = { image.put("", extra: [(png, pngData)]); }
+        expect(SyntheticCopyCapture.capture(image) == .noSelection, "an image only is no selection")
+
+        // Previous clipboard holds a password: copy works, the password is not written back
+        let secret = FakeCopyEnvironment()
+        secret.put("made-up-Passw0rd!", extra: [(ClipboardGuard.transientType, Data("1".utf8))])
+        secret.appCopies("Selected text")
+        expect(SyntheticCopyCapture.capture(secret) == .text("Selected text"), "selection captured")
+        expect(secret.pasteboard.string(forType: .string) == nil, "a transient password is not restored")
+    }
+
+    // MARK: - Markers declared without data (SEC-62)
+
+    static func declaredMarkers() {
+        for marker in [ClipboardGuard.concealedType, ClipboardGuard.transientType] {
+            let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.glossa.tests.\(UUID().uuidString)"))
+            defer { pasteboard.releaseGlobally() }
+            pasteboard.declareTypes([.string, marker], owner: nil)
+            pasteboard.setString("made-up-Passw0rd!", forType: .string)
+            expect(ClipboardGuard.containsSensitiveMarker(pasteboard), "\(marker.rawValue) declared without data is seen live")
+            let saved = ClipboardGuard.snapshot(of: pasteboard)
+            expect(!ClipboardGuard.mayRestore(saved), "\(marker.rawValue) declared without data blocks the write-back")
+            let count = ClipboardGuard.writeProtected("Polished sentence.", to: pasteboard)
+            ClipboardGuard.restore(saved, to: pasteboard, ifChangeCountIs: count)
+            expect(pasteboard.string(forType: .string) == nil, "\(marker.rawValue) declared without data is not restored")
+        }
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.glossa.tests.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
+        pasteboard.setString("meeting notes", forType: .string)
+        expect(!ClipboardGuard.containsSensitiveMarker(pasteboard), "ordinary text has no marker")
+        pasteboard.clearContents()
+        ClipboardGuard.writeProtected("Kept result.", to: pasteboard)
+        expect(ClipboardGuard.containsSensitiveMarker(pasteboard) && ClipboardGuard.mayRestore(ClipboardGuard.snapshot(of: pasteboard)), "Glossa's own protected result is seen but may be restored")
     }
 }

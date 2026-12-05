@@ -109,7 +109,7 @@ enum SyntheticCopyPolicy {
     private static let textInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
 
     /// Whether Cmd+C may be simulated when Accessibility returned no selected text.
-    /// Text obtained this way must still be confirmed by a click before it is sent.
+    /// The copy is then checked by `CopyPolicy` before anything is sent.
     static func mayCopy(
         isSecureInputActive: Bool,
         role: String?,
@@ -126,6 +126,158 @@ enum SyntheticCopyPolicy {
         }
         return true
     }
+
+    /// The selected length to check copied text against: only text inputs report it reliably.
+    static func reliableLength(role: String?, rangeLength: Int?) -> Int? {
+        guard let role, textInputRoles.contains(role), let rangeLength, rangeLength > 0 else { return nil }
+        return rangeLength
+    }
+}
+
+// MARK: - Copy-based selection capture
+
+/// Everything observed around one simulated Cmd+C, with the text still untrimmed.
+struct CopyAttempt: Equatable {
+    /// Milliseconds after the key press at which the clipboard first changed; nil if it never did.
+    var clipboardChangedAfterMs: Int? = 20
+    var changeCountAtCopy = 7
+    var changeCountNow = 7
+    var hasSensitiveMarker = false
+    var copiedText: String? = "Hello world"
+    var pidBefore: pid_t? = 4101
+    var pidAfter: pid_t? = 4101
+    var isSameFocusedElement = true
+    var rangeBefore: NSRange?
+    var rangeAfter: NSRange?
+    /// Length of the selection that a text input reported before copying; nil when the app's range cannot be trusted.
+    var expectedLength: Int?
+}
+
+enum CopyUncertainty: String, CaseIterable {
+    case stale, appChanged, focusChanged, selectionChanged, clipboardChangedAgain, sensitiveClipboard, lengthMismatch
+
+    var userMessage: String {
+        switch self {
+        case .stale: return "Copying the selection took too long to trust. Nothing was sent. Select the text and try again."
+        case .appChanged: return "Another app came to the front while copying. Nothing was sent. Select the text and try again."
+        case .focusChanged: return "The focused field changed while copying. Nothing was sent. Select the text and try again."
+        case .selectionChanged: return "The selection changed while copying. Nothing was sent. Select the text and try again."
+        case .clipboardChangedAgain: return "The clipboard changed again while copying, so the copied text can't be trusted. Nothing was sent. Try again."
+        case .sensitiveClipboard: return "The clipboard holds a protected item (such as a password), so Glossa did not read it. Nothing was sent."
+        case .lengthMismatch: return "The copied text doesn't match the selection. Nothing was sent. Select the text and try again."
+        }
+    }
+}
+
+enum CopyVerdict: Equatable {
+    case accept(String)
+    /// Nothing was copied, or what was copied has no text.
+    case noSelection
+    /// Something looked wrong. No provider request may follow.
+    case uncertain(CopyUncertainty)
+}
+
+/// Decides whether text that a simulated copy put on the clipboard can be sent without a click.
+/// macOS does not say which app wrote the clipboard, so this accepts only a single, prompt change
+/// while the front app, focused field and selection stayed as they were. It cannot prove who wrote it.
+enum CopyPolicy {
+    static let freshnessLimitMs = 200
+
+    static func evaluate(_ attempt: CopyAttempt) -> CopyVerdict {
+        guard let changedAfter = attempt.clipboardChangedAfterMs else { return .noSelection }
+        if attempt.hasSensitiveMarker { return .uncertain(.sensitiveClipboard) }
+        if changedAfter > freshnessLimitMs { return .uncertain(.stale) }
+        guard let pid = attempt.pidBefore, attempt.pidAfter == pid else { return .uncertain(.appChanged) }
+        if !attempt.isSameFocusedElement { return .uncertain(.focusChanged) }
+        if attempt.rangeBefore != attempt.rangeAfter { return .uncertain(.selectionChanged) }
+        if attempt.changeCountNow != attempt.changeCountAtCopy { return .uncertain(.clipboardChangedAgain) }
+        guard let raw = attempt.copiedText else { return .noSelection }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return .noSelection }
+        if let expected = attempt.expectedLength,
+           raw.replacingOccurrences(of: "\r\n", with: "\n").utf16.count != expected {
+            return .uncertain(.lengthMismatch)
+        }
+        return .accept(text)
+    }
+}
+
+enum CopyCaptureResult: Equatable {
+    case text(String)
+    case noSelection
+    case uncertain(CopyUncertainty)
+}
+
+/// Everything the capture needs from the outside world, so it can run against a private clipboard in tests.
+protocol CopyEnvironment {
+    var pasteboard: NSPasteboard { get }
+    /// Selected length reported by a text input whose range can be trusted; nil otherwise.
+    var reliableSelectionLength: Int? { get }
+    /// Front app, focused field (relative to the one when the capture began) and selection right now.
+    func target() -> TargetState
+    func postCopy() -> Bool
+    func pause(milliseconds: Int)
+    func elapsedMilliseconds() -> Int
+}
+
+enum SyntheticCopyCapture {
+    static let pollStepMs = 10
+    static let pollSteps = 15
+    static let settleMs = 30
+
+    /// Simulates Cmd+C, checks the result with `CopyPolicy` and puts the previous clipboard back,
+    /// but only when the copy is accepted and nothing has written to the clipboard since.
+    /// In every other case the clipboard is left alone, so a later writer is never overwritten.
+    static func capture(_ env: CopyEnvironment) -> CopyCaptureResult {
+        let pasteboard = env.pasteboard
+        let previous = ClipboardGuard.snapshot(of: pasteboard)
+        let startCount = pasteboard.changeCount
+        let before = env.target()
+        let expectedLength = env.reliableSelectionLength.flatMap { $0 > 0 ? $0 : nil }
+        let startedAt = env.elapsedMilliseconds()
+
+        guard env.postCopy() else { return .noSelection }
+
+        var changedAfter: Int?
+        var countAtCopy = startCount
+        for _ in 0..<pollSteps {
+            env.pause(milliseconds: pollStepMs)
+            if pasteboard.changeCount != startCount {
+                changedAfter = env.elapsedMilliseconds() - startedAt
+                countAtCopy = pasteboard.changeCount
+                break
+            }
+        }
+        guard changedAfter != nil else { return .noSelection }
+
+        env.pause(milliseconds: settleMs)
+        let sensitive = ClipboardGuard.containsSensitiveMarker(pasteboard)
+        let text = sensitive ? nil : pasteboard.string(forType: .string)
+        let after = env.target()
+
+        let verdict = CopyPolicy.evaluate(CopyAttempt(
+            clipboardChangedAfterMs: changedAfter,
+            changeCountAtCopy: countAtCopy,
+            changeCountNow: pasteboard.changeCount,
+            hasSensitiveMarker: sensitive,
+            copiedText: text,
+            pidBefore: before.frontmostPID,
+            pidAfter: after.frontmostPID,
+            isSameFocusedElement: after.isSameFocusedElement,
+            rangeBefore: before.selectedRange,
+            rangeAfter: after.selectedRange,
+            expectedLength: expectedLength
+        ))
+        switch verdict {
+        case .accept(let selected):
+            ClipboardGuard.restore(previous, to: pasteboard, ifChangeCountIs: countAtCopy)
+            return .text(selected)
+        case .noSelection:
+            return .noSelection
+        case .uncertain(let reason):
+            return .uncertain(reason)
+        }
+    }
 }
 
 // MARK: - Clipboard handling
@@ -135,16 +287,27 @@ enum ClipboardGuard {
     static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
 
+    /// Copies every item. Marker types are kept even when a password manager declared them
+    /// without data, so `mayRestore` still sees them.
     static func snapshot(of pasteboard: NSPasteboard) -> [NSPasteboardItem] {
         (pasteboard.pasteboardItems ?? []).map { item in
             let copy = NSPasteboardItem()
             for type in item.types {
                 if let data = item.data(forType: type) {
                     copy.setData(data, forType: type)
+                } else if type == concealedType || type == transientType {
+                    copy.setData(Data(), forType: type)
                 }
             }
             return copy
         }
+    }
+
+    /// True when the live clipboard declares a concealed or transient marker, with or without data.
+    static func containsSensitiveMarker(_ pasteboard: NSPasteboard) -> Bool {
+        var types = Set(pasteboard.types ?? [])
+        for item in pasteboard.pasteboardItems ?? [] { types.formUnion(item.types) }
+        return types.contains(concealedType) || types.contains(transientType)
     }
 
     /// Marks Glossa's own protected writes, which may be put back.

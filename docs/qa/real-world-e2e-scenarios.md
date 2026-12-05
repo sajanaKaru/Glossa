@@ -1,4 +1,4 @@
-# Glossa — Real-World End-to-End Scenarios (1.2.2 Build 9)
+# Glossa — Real-World End-to-End Scenarios (1.2.2 Build 10)
 
 **Any step on a real Mac, app, key or provider needs the owner's permission, asked fresh each time, through CTO.**
 
@@ -20,10 +20,10 @@ Select three paragraphs, press `⌥⇧R`, turn Wi-Fi off while the overlay pulse
 Polish about 1,500 words. Expect the length-limit message, never a shortened replacement.
 
 ## 5. Editor with only a caret (M4)
-In VS Code, with a line such as `DB_PASSWORD=example-not-real` and nothing selected, press `⌥Space`. Expect no request containing that line. If a preview card appears, nothing is sent until clicked; press `Esc`.
+In VS Code, with a line such as `DB_PASSWORD=example-not-real` and nothing selected, press `⌥Space`. Expect no request containing that line: a caret with no selection opens the manual input pill. Note which message, if any, appears.
 
-## 6. App that hides its selection (M4, L1)
-Copy an image. Select text in an app where Glossa shows the preview card. Expect the card, then after `Esc` the image still on the clipboard. Click "Send" on a second run and confirm only the shown text is processed. Auto-replace is not used here.
+## 6. App that hides its selection (SEC-41, SEC-97 to SEC-100)
+Copy an image first. In an app where Glossa cannot read the selection through Accessibility, select a sentence and press the translate shortcut, then polish. Expect the request to start with no extra click, the popover to name the source app and provider, and `Esc` to cancel it. Afterwards the image is still on the clipboard. Repeat with a different selection, then the same one twice: each uses its own text. Then try to break it: quickly switch apps or fields right after pressing the shortcut, and write to the clipboard from another program (for example a clipboard utility) at the same moment. Expect no request and a message, or the right text; never other text. Auto-replace is not used here. Offline coverage only: `./Tests/e2e/run.sh` (`CaptureQA`); the live steps are not run.
 
 ## 7. Wrong key box (L4)
 Paste a `gsk_…` key under OpenAI and Gemini, and an `sk-ant-…` key under OpenAI. Expect rejection with no network request. Then confirm a real key of each provider (including a Gemini `AQ.` key if available) passes.
@@ -41,7 +41,7 @@ With 1.2.1 save a made-up Groq, OpenAI and Gemini key. Install 1.2.2 and open it
 Run `./Tests/e2e/run.sh`. It covers Gemini, OpenAI and Groq shapes with clean, cut, reset, stalled, token-limit, filtered, damaged and error replies, in both popover and auto-replace modes.
 
 ## 12. Password manager, then an app that hides its selection (SEC-62)
-Copy a made-up password from a password manager that marks it `org.nspasteboard.ConcealedType` / `org.nspasteboard.TransientType`. Trigger Glossa in an app that needs the copy fallback. Expect the password NOT to be written back (clipboard emptied or holding only Glossa's own kept result). Note: entries written with empty string/`Data()` are blocked cleanly; a marker only declared via `declareTypes` with no data (`nil`) is still a known Low gap.
+Copy a made-up password from a password manager that marks it `org.nspasteboard.ConcealedType` / `org.nspasteboard.TransientType`. Trigger Glossa in an app that needs the copy fallback. Expect the password NOT to be written back (clipboard emptied or holding only Glossa's own kept result), and, if the manager's entry is still on the clipboard when the shortcut copies, a message and no request. Markers declared with no data are handled in Build 10 (offline tests only); confirm with a real password manager.
 
 ## 13. Slow or remote app (SEC-63)
 With auto-replace on, polish in a remote-desktop window or a heavily loaded Electron app while the clipboard holds `OLD CLIPBOARD`. Expect the polished text or nothing, never `OLD CLIPBOARD`.
