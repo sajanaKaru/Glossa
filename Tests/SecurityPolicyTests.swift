@@ -36,6 +36,7 @@ struct SecurityPolicyTests {
         sensitiveClipboard()
         connectionCheck()
         groqModels()
+        providerStreamShapes()
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -464,5 +465,24 @@ struct SecurityPolicyTests {
             let body = provider.chatBody(model: provider.defaultModel, prompt: "x", maxTokens: 1024, stream: true)
             expect(body["reasoning_effort"] == nil && body["include_reasoning"] == nil, "\(provider.displayName) body unchanged")
         }
+    }
+
+    // MARK: - M2, provider-shaped streams
+
+    static func providerStreamShapes() {
+        func gemini(_ content: String, _ reason: String? = nil) -> String {
+            let tail = reason.map { ",\"finish_reason\":\"\($0)\"" } ?? ""
+            return "data: {\"choices\":[{\"delta\":{\"content\":\"\(content)\",\"role\":\"assistant\"},\"index\":0\(tail)}],\"object\":\"chat.completion.chunk\"}"
+        }
+        // Gemini puts finish_reason on the last content chunk
+        let last = accumulate([gemini("Please review "), gemini("the PR.", "stop"), "data: [DONE]"])
+        expect(last.isCleanCompletion && last.text == "Please review the PR.", "Gemini shape is clean")
+        expect(!accumulate([gemini("Please review ")]).isCleanCompletion, "Gemini stream cut off is not clean")
+        expect(!accumulate([gemini("Please", "length"), "data: [DONE]"]).isCleanCompletion, "Gemini token limit is not clean")
+        expect(accumulate([gemini("A", "stop") + "\r", "data: [DONE]\r"]).isCleanCompletion, "CRLF line endings are accepted")
+        // Groq adds x_groq; some providers send a trailing usage chunk with no choices
+        let groq = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"x_groq\":{\"id\":\"req_1\"}}"
+        expect(accumulate([delta("Ok."), groq, "data: [DONE]"]).isCleanCompletion, "Groq final chunk is clean")
+        expect(accumulate([delta("Ok."), finish("stop"), "data: {\"choices\":[],\"usage\":{\"total_tokens\":9}}", "data: [DONE]"]).isCleanCompletion, "usage chunk is ignored")
     }
 }
