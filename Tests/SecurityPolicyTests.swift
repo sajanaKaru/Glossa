@@ -4,6 +4,12 @@ import Security
 
 // Standalone test runner (no XCTest needed): Tests/run_tests.sh
 // All keys, texts and process IDs below are made up.
+// Compiled with -D GLOSSA_NO_SYSTEM_KEYCHAIN: the binary has no way to call the Keychain, and every
+// KeychainHelper here gets an in-memory store and a private UserDefaults suite.
+
+#if !GLOSSA_NO_SYSTEM_KEYCHAIN
+#error("Build the unit tests with -D GLOSSA_NO_SYSTEM_KEYCHAIN (Tests/run_tests.sh); without it KeychainHelper would use the login Keychain")
+#endif
 
 @main
 struct SecurityPolicyTests {
@@ -28,6 +34,7 @@ struct SecurityPolicyTests {
         providerErrors()
         keyFormat()
         keychain()
+        defaultStoreIsInert()
         writeVerification()
         clearThenSaveKey()
         removalNotices()
@@ -242,17 +249,50 @@ struct SecurityPolicyTests {
 
     // MARK: - M3 / L5
 
+    /// Stands in for the Keychain. `refusesDelete` mimics macOS refusing to delete an item an earlier
+    /// ad-hoc build created (errSecInvalidOwnerEdit), which Glossa answers by blanking the secret.
+    final class InMemoryKeychainStore: KeychainStore {
+        var items: [String: Data] = [:]
+        var refusesDelete = false
+        private func id(_ q: [String: Any]) -> String {
+            "\(q[kSecAttrService as String] as? String ?? "")|\(q[kSecAttrAccount as String] as? String ?? "")"
+        }
+        func copyMatching(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
+            guard let data = items[id(query)] else { return (errSecItemNotFound, nil) }
+            return (errSecSuccess, (query[kSecReturnData as String] as? Bool) == true ? data : nil)
+        }
+        func add(_ attributes: [String: Any]) -> OSStatus {
+            guard items[id(attributes)] == nil else { return errSecDuplicateItem }
+            items[id(attributes)] = attributes[kSecValueData as String] as? Data ?? Data()
+            return errSecSuccess
+        }
+        func update(_ query: [String: Any], _ attributes: [String: Any]) -> OSStatus {
+            guard items[id(query)] != nil else { return errSecItemNotFound }
+            if let data = attributes[kSecValueData as String] as? Data { items[id(query)] = data }
+            return errSecSuccess
+        }
+        func delete(_ query: [String: Any]) -> OSStatus {
+            guard items[id(query)] != nil else { return errSecItemNotFound }
+            if refusesDelete { return errSecInvalidOwnerEdit }
+            items[id(query)] = nil
+            return errSecSuccess
+        }
+    }
+
+    /// A helper wired to a fresh in-memory store and a private defaults suite
+    static func isolatedHelper(service: String) -> (helper: KeychainHelper, store: InMemoryKeychainStore, cleanup: () -> Void) {
+        let suite = "com.glossa.tests.defaults.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let store = InMemoryKeychainStore()
+        let helper = KeychainHelper(service: service, store: store, defaults: defaults)
+        return (helper, store, { defaults.removePersistentDomain(forName: suite) })
+    }
+
     static func keychain() {
-        // Throwaway service so no real Glossa item is read or written
         let service = "com.glossa.tests.\(UUID().uuidString)"
         let account = "OPENAI_API_KEY"
-        let helper = KeychainHelper(service: service)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        defer { SecItemDelete(query as CFDictionary) }
+        let (helper, store, cleanup) = isolatedHelper(service: service)
+        defer { cleanup() }
 
         expect(KeychainHelper.itemAccessibility == kSecAttrAccessibleWhenUnlockedThisDeviceOnly, "device-only accessibility")
         do {
@@ -262,9 +302,19 @@ struct SecurityPolicyTests {
             try helper.saveKey("sk-test-second-00000000000", account: account, service: service)
             let after = try helper.getKey(account: account, service: service)
             expect(after == "sk-test-second-00000000000", "add then update round-trips")
+            expect(store.items.count == 1, "the second save updates the same item")
         } catch {
             expect(false, "keychain round-trip threw \(error)")
         }
+    }
+
+    /// With the item-function-free build, the default store must refuse rather than reach the Keychain
+    static func defaultStoreIsInert() {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "com.glossa.tests.inert"]
+        let store = SystemKeychainStore()
+        expect(store.copyMatching(query).status == errSecNotAvailable, "test-build default store reads nothing")
+        expect(store.add(query) == errSecNotAvailable && store.update(query, query) == errSecNotAvailable && store.delete(query) == errSecNotAvailable,
+               "test-build default store writes nothing")
     }
 
     // MARK: - Write verification (Safari / VS Code ignore a "successful" write)
@@ -306,13 +356,8 @@ struct SecurityPolicyTests {
     static func clearThenSaveKey() {
         let service = "com.glossa.tests.\(UUID().uuidString)"
         let account = KeychainHelper.defaultAccount // Groq
-        let flags = ["com.glossa.macos.hasExplicitlyDeletedKey", "com.lingobar.macos.hasExplicitlyDeletedKey"]
-        flags.forEach { UserDefaults.standard.removeObject(forKey: $0) }
-        let helper = KeychainHelper(service: service)
-        defer {
-            _ = try? helper.deleteKey(account: account, service: service)
-            flags.forEach { UserDefaults.standard.removeObject(forKey: $0) }
-        }
+        let (helper, store, cleanup) = isolatedHelper(service: service)
+        defer { cleanup() }
         do {
             try helper.saveKey("gsk_madeUpFirstKey000000000", account: account, service: service)
             try helper.deleteKey(account: account, service: service)
@@ -323,10 +368,19 @@ struct SecurityPolicyTests {
             expect(resaved == "gsk_madeUpSecondKey00000000", "Groq key saved after Clear Key is readable again")
 
             // State left behind by the earlier bug: only the LingoBar flag is still set
-            UserDefaults.standard.set(true, forKey: "com.lingobar.macos.hasExplicitlyDeletedKey")
+            helper.defaults.set(true, forKey: "com.lingobar.macos.hasExplicitlyDeletedKey")
             try helper.saveKey("gsk_madeUpThirdKey000000000", account: account, service: service)
             let recovered = try helper.getKey(account: account, service: service)
             expect(recovered == "gsk_madeUpThirdKey000000000", "saving again recovers an affected install")
+
+            // macOS refuses to delete an item an earlier ad-hoc build made: the secret is blanked instead
+            store.refusesDelete = true
+            let emptied = try helper.deleteKey(account: account, service: service)
+            expect(emptied == [KeychainEntry(service: service, account: account)], "a refused delete reports the blanked entry")
+            expect(try helper.getKey(account: account, service: service) == nil, "a blanked entry reads as absent")
+            store.refusesDelete = false
+            try helper.saveKey("gsk_madeUpFourthKey00000000", account: account, service: service)
+            expect(try helper.getKey(account: account, service: service) == "gsk_madeUpFourthKey00000000", "a key saved over a blanked entry reads back")
         } catch {
             expect(false, "clear/save round-trip threw \(error)")
         }

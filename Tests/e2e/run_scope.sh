@@ -20,7 +20,8 @@ SERVER=$!
 sleep 1
 kill -0 "${SERVER}" # fails if the port is taken
 
-swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${OUT}/ErrorCodeQA.swift" -o "${OUT}/glossa-qa-errors"
+swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${OUT}/ErrorCodeQA.swift" -o "${OUT}/glossa-qa-errors"
+"${HERE}/../assert_no_keychain_access.sh" binary "${OUT}/glossa-qa-errors"
 status=0
 "${OUT}/glossa-qa-errors" 2>"${OUT}/app.log" || status=1
 grep '\[Glossa\]' "${OUT}/app.log" | sed 's/.*\[Glossa\]/LOG [Glossa]/' | sort | uniq -c
@@ -47,6 +48,7 @@ for old, new in [
     s = s.replace(old, new)
 p.write_text(s)
 PY
-swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/ReopenQA.swift" -o "${OUT}/glossa-qa-reopen"
+swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${HERE}/ReopenQA.swift" -o "${OUT}/glossa-qa-reopen"
+"${HERE}/../assert_no_keychain_access.sh" binary "${OUT}/glossa-qa-reopen"
 "${OUT}/glossa-qa-reopen" 2>>"${OUT}/app.log" || status=1
 exit "${status}"

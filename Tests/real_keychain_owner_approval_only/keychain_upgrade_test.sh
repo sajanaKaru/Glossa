@@ -1,9 +1,14 @@
 #!/bin/bash
+# DO NOT RUN without the owner's explicit, fresh approval for this run. It writes and deletes items in
+# the LOGIN KEYCHAIN (throwaway services, but still the real Keychain). It is not executable, is not
+# called by any default script, and no environment flag or prompt turns it on: approval comes from the
+# owner in the conversation, and then someone runs it deliberately with `bash <path>`.
+#
 # Clear Key and re-save across two ad-hoc builds (old = before an update, new = after).
 # Uses a throwaway Keychain service and never shows a dialog.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="$(mktemp -d)"
 SERVICE="com.glossa.tests.upgrade.$$.${RANDOM}"
 

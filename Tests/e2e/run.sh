@@ -17,10 +17,12 @@ for port in 18765 18766; do
 done
 sleep 1
 
-swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/StreamQA.swift" -o "${OUT}/glossa-qa-stream"
-swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/TranslateQA.swift" -o "${OUT}/glossa-qa-translate"
-swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/ModelQA.swift" -o "${OUT}/glossa-qa-models"
-swiftc -parse-as-library -suppress-warnings "${OUT}"/src/*.swift "${HERE}/CaptureQA.swift" -o "${OUT}/glossa-qa-capture"
+swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${HERE}/StreamQA.swift" -o "${OUT}/glossa-qa-stream"
+swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${HERE}/TranslateQA.swift" -o "${OUT}/glossa-qa-translate"
+swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${HERE}/ModelQA.swift" -o "${OUT}/glossa-qa-models"
+swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${HERE}/CaptureQA.swift" -o "${OUT}/glossa-qa-capture"
+# The harness binaries link no Keychain item functions, so none of them can touch the login Keychain
+"${HERE}/../assert_no_keychain_access.sh" binary "${OUT}"/glossa-qa-stream "${OUT}"/glossa-qa-translate "${OUT}"/glossa-qa-models "${OUT}"/glossa-qa-capture
 "${OUT}/glossa-qa-stream" 2>"${OUT}/app.log"
 "${OUT}/glossa-qa-translate" 2>>"${OUT}/app.log"
 "${OUT}/glossa-qa-models" 2>>"${OUT}/app.log"
