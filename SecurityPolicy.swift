@@ -1,0 +1,314 @@
+import AppKit
+import Foundation
+
+// Security decisions kept free of UI and Accessibility calls so they can be unit tested
+// (see Tests/SecurityPolicyTests.swift).
+
+// MARK: - Replacement target verification
+
+/// What the user had selected, and where, at the moment the shortcut was pressed.
+struct SelectionSnapshot: Equatable {
+    let frontmostPID: pid_t
+    /// Untrimmed selected text.
+    let text: String
+    let range: NSRange?
+}
+
+/// The same facts, read again immediately before replacing.
+struct TargetState: Equatable {
+    let frontmostPID: pid_t?
+    let isSameFocusedElement: Bool
+    let selectedText: String?
+    let selectedRange: NSRange?
+}
+
+enum ReplacementGate {
+    /// Fail-closed: anything that cannot be re-read counts as changed.
+    static func isUnchanged(captured: SelectionSnapshot, current: TargetState) -> Bool {
+        guard current.frontmostPID == captured.frontmostPID,
+              current.isSameFocusedElement,
+              current.selectedText == captured.text else {
+            return false
+        }
+        if let range = captured.range {
+            return current.selectedRange == range
+        }
+        return true
+    }
+
+    /// Removes control characters (escape sequences, backspace, NUL) from model output.
+    /// Newline, carriage return and tab are kept. Format characters such as the
+    /// zero-width joiner, which Sinhala needs, are not control characters and stay.
+    static func removingControlCharacters(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            let isKeptWhitespace = scalar == "\n" || scalar == "\r" || scalar == "\t"
+            if isKeptWhitespace || scalar.properties.generalCategory != .control {
+                scalars.append(scalar)
+            }
+        }
+        return String(scalars)
+    }
+}
+
+// MARK: - Synthetic Cmd+C guard
+
+enum SyntheticCopyPolicy {
+    private static let textInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
+
+    /// Whether Cmd+C may be simulated when Accessibility returned no selected text.
+    /// Text obtained this way must still be confirmed by a click before it is sent.
+    static func mayCopy(
+        isSecureInputActive: Bool,
+        role: String?,
+        subrole: String?,
+        selectedRangeLength: Int?
+    ) -> Bool {
+        if isSecureInputActive || role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+            return false
+        }
+        // A text input reporting an empty range has nothing selected; some editors would
+        // copy the whole current line. Other roles (web areas) report unreliable ranges.
+        if let role, textInputRoles.contains(role), selectedRangeLength == 0 {
+            return false
+        }
+        return true
+    }
+}
+
+// MARK: - Clipboard handling
+
+enum ClipboardGuard {
+    // Conventions from nspasteboard.org: clipboard managers should not record these.
+    static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
+    static func snapshot(of pasteboard: NSPasteboard) -> [NSPasteboardItem] {
+        (pasteboard.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) {
+                    copy.setData(data, forType: type)
+                }
+            }
+            return copy
+        }
+    }
+
+    static func restore(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard) {
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        if !items.isEmpty {
+            pasteboard.writeObjects(items)
+        }
+    }
+
+    /// Writes a result that stays on this Mac (no Universal Clipboard) and is marked
+    /// transient and concealed. Returns the resulting change count.
+    @discardableResult
+    static func writeProtected(_ text: String, to pasteboard: NSPasteboard) -> Int {
+        pasteboard.prepareForNewContents(with: .currentHostOnly)
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setString("", forType: transientType)
+        item.setString("", forType: concealedType)
+        pasteboard.writeObjects([item])
+        return pasteboard.changeCount
+    }
+
+    /// Restores `items` only if nothing else has written to the pasteboard since `changeCount`.
+    static func restore(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard, ifChangeCountIs changeCount: Int) {
+        guard pasteboard.changeCount == changeCount else { return }
+        restore(items, to: pasteboard)
+    }
+}
+
+// MARK: - Stream completeness
+
+/// Parses an OpenAI-compatible SSE stream and records whether it finished cleanly.
+struct PolishStreamAccumulator {
+    struct ProviderError: Equatable {
+        let code: String?
+        let message: String
+    }
+
+    private(set) var text = ""
+    private(set) var receivedDone = false
+    private(set) var finishReason: String?
+    private(set) var hadMalformedData = false
+    private(set) var providerError: ProviderError?
+
+    /// Only a `[DONE]` stream with `finish_reason == "stop"` and no damaged chunk
+    /// may replace or overwrite anything.
+    var isCleanCompletion: Bool {
+        receivedDone && finishReason == "stop" && !hadMalformedData && providerError == nil && !text.isEmpty
+    }
+
+    mutating func markMalformed() {
+        hadMalformedData = true
+    }
+
+    mutating func consume(line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !receivedDone, trimmed.hasPrefix("data:") else { return }
+
+        let payload = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        if payload == "[DONE]" {
+            receivedDone = true
+            return
+        }
+
+        guard let data = payload.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            hadMalformedData = true
+            return
+        }
+
+        if let error = json["error"] as? [String: Any] {
+            providerError = ProviderError(
+                code: error["code"] as? String,
+                message: error["message"] as? String ?? "Unknown stream error"
+            )
+            return
+        }
+
+        guard let choice = (json["choices"] as? [[String: Any]])?.first else { return }
+        if let reason = choice["finish_reason"] as? String {
+            finishReason = reason
+        }
+        if let content = (choice["delta"] as? [String: Any])?["content"] as? String {
+            text.append(content)
+        }
+    }
+}
+
+// MARK: - Provider networking
+
+enum ProviderNetworking {
+    /// No disk cache, no cookies, nothing persisted.
+    static func makeConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        return configuration
+    }
+
+    static func allowsRedirect(from original: URL?, to target: URL?) -> Bool {
+        guard let original, let target,
+              original.scheme?.lowercased() == "https",
+              target.scheme?.lowercased() == "https",
+              let originalHost = original.host?.lowercased(),
+              target.host?.lowercased() == originalHost else {
+            return false
+        }
+        return (original.port ?? 443) == (target.port ?? 443)
+    }
+}
+
+final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let allowed = ProviderNetworking.allowsRedirect(from: task.originalRequest?.url, to: request.url)
+        completionHandler(allowed ? request : nil)
+    }
+}
+
+// MARK: - Provider error presentation
+
+/// Users see fixed messages only. Provider text goes to the local log, redacted and truncated.
+enum ProviderErrorPresenter {
+    static func isQuotaError(code: String?, message: String?) -> Bool {
+        code == "insufficient_quota" || (message?.lowercased().contains("quota") ?? false)
+    }
+
+    static func isQuotaError(body: Data) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+        let error = json["error"] as? [String: Any]
+        let message = error?["message"] as? String ?? json["error"] as? String ?? json["message"] as? String
+        return isQuotaError(code: error?["code"] as? String, message: message)
+    }
+
+    static func userMessage(provider: AIProvider, statusCode: Int?, isQuota: Bool) -> String {
+        let name = provider.displayName
+        if isQuota {
+            let billing: String
+            switch provider {
+            case .openAI: billing = "platform.openai.com/account/billing"
+            case .gemini: billing = "aistudio.google.com"
+            case .groq: billing = "console.groq.com"
+            }
+            return "\(name) API error: You have exceeded your account quota. Check billing at \(billing)."
+        }
+        guard let code = statusCode else {
+            return "\(name) API error: The provider could not complete the request. Try again."
+        }
+        switch code {
+        case 400 where provider == .gemini, 401:
+            return "\(name) API error (\(code)): Invalid or unauthorized API key."
+        case 400:
+            return "\(name) API error (400): Bad request."
+        case 403:
+            return "\(name) API error (403): Access forbidden or restricted API key."
+        case 429:
+            return "\(name) API error (429): Rate limit or quota exceeded. Try again shortly."
+        default:
+            return "\(name) API error (\(code)): Unable to complete request."
+        }
+    }
+
+    static func redactedLogDetail(_ raw: String, limit: Int = 500) -> String {
+        let patterns = [
+            "(?i)bearer\\s+\\S+",
+            "(sk-|gsk_|AIza|AQ\\.)[A-Za-z0-9_.*\\-]+"
+        ]
+        var result = raw
+        for pattern in patterns {
+            result = result.replacingOccurrences(of: pattern, with: "[redacted]", options: .regularExpression)
+        }
+        return String(result.prefix(limit))
+    }
+}
+
+// MARK: - API key format
+
+enum APIKeyValidator {
+    /// Returns a short reason if `key` cannot be a key for `provider`, so that it is
+    /// never sent to the wrong company.
+    static func validationError(for key: String, provider: AIProvider) -> String? {
+        let isPrintableASCII = key.unicodeScalars.allSatisfy { $0.value > 0x20 && $0.value < 0x7F }
+        guard isPrintableASCII else {
+            return "Key has spaces or invalid characters"
+        }
+
+        let prefixes: [String]
+        let lengths: ClosedRange<Int>
+        switch provider {
+        case .groq:
+            prefixes = ["gsk_"]
+            lengths = 20...256
+        case .openAI:
+            prefixes = ["sk-"]
+            lengths = 20...512
+        case .gemini:
+            // "AIza" are standard keys; "AQ." are the newer AI Studio auth keys.
+            prefixes = ["AIza", "AQ."]
+            lengths = 30...512
+        }
+
+        let isAnthropicKey = key.hasPrefix("sk-ant-")
+        guard !isAnthropicKey, prefixes.contains(where: key.hasPrefix) else {
+            return "Not a \(provider.displayName) key (\(prefixes.joined(separator: " or "))…)"
+        }
+        guard lengths.contains(key.count) else {
+            return "Key length is not valid"
+        }
+        return nil
+    }
+}

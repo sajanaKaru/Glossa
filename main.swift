@@ -176,10 +176,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Headless Polish & Selection Replacement state
     var isHeadlessPolishActive: Bool = false
-    var headlessTargetElement: AXUIElement?
+    var headlessTarget: ReplacementTarget?
     var headlessTargetBounds: NSRect?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Earlier versions used a disk-backed session; drop anything it cached.
+        URLCache.shared.removeAllCachedResponses()
+
         let popoverView = InlinePopoverView(
             vm: viewModel,
             onClose: { [weak self] in
@@ -456,7 +459,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         self?.dismissPopover()
                     }
                 }
-            } else if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && (self?.panel.isVisible == true) { // Option + Return to polish
+            } else if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && (self?.panel.isVisible == true) && (self?.viewModel.needsSendConfirmation == false) { // Option + Return to polish
                 DispatchQueue.main.async {
                     self?.viewModel.runProfessionalPolishAndCopy()
                 }
@@ -486,7 +489,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.triggerInstantAction(mode: .rewrite)
                 return nil
             }
-            if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) { // Option + Return
+            if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && !self.viewModel.needsSendConfirmation { // Option + Return
                 self.viewModel.runProfessionalPolishAndCopy()
                 return nil
             }
@@ -599,6 +602,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
+        viewModel.$needsSendConfirmation
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updatePopoverSize()
+            }
+            .store(in: &cancellables)
+
         viewModel.$isPolishing
             .sink { [weak self] _ in
                 self?.updatePopoverSize()
@@ -665,17 +675,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Check for Headless In-Place Polish Mode
         let autoReplaceOnPolish = UserDefaults.standard.bool(forKey: "autoReplaceOnPolish")
-        if mode == .rewrite && autoReplaceOnPolish {
-            if let text = captureResult.text, !text.isEmpty {
-                let isEditable = InPlaceTextReplacer.isElementEditable(captureResult.focusedElement)
-                if isEditable {
-                    // Verified editable target: run headless in-place replacement
-                    startHeadlessPolish(text: text, bounds: captureResult.bounds, targetElement: captureResult.focusedElement)
-                    return
-                }
-                // Read-only target detected: smoothly fall through to standard popover dialog
-            }
+        if mode == .rewrite && autoReplaceOnPolish,
+           let text = captureResult.text, !text.isEmpty,
+           let target = captureResult.target,
+           InPlaceTextReplacer.isElementEditable(target.textElement) {
+            // Verified editable target: run headless in-place replacement
+            startHeadlessPolish(text: text, bounds: captureResult.bounds, target: target)
+            return
         }
+        // Read-only, unverifiable or copied selections fall through to the standard popover dialog
 
         if let text = captureResult.text, !text.isEmpty {
             // Selected text found
@@ -686,7 +694,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             positionPanel(anchoredTo: captureResult.bounds, desiredHeight: 140)
             panel.orderFrontRegardless()
 
-            if mode == .rewrite {
+            if captureResult.requiresConfirmation {
+                // Text came from a simulated copy: nothing is sent until the user clicks.
+                viewModel.needsSendConfirmation = true
+            } else if mode == .rewrite {
                 viewModel.runProfessionalPolishAndCopy()
             } else {
                 viewModel.runTranslate()
@@ -702,47 +713,44 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startHeadlessPolish(text: String, bounds: NSRect, targetElement: AXUIElement?) {
+    private func startHeadlessPolish(text: String, bounds: NSRect, target: ReplacementTarget) {
         dismissPopover()
         cancelHeadlessPolish()
 
         isHeadlessPolishActive = true
         headlessTargetBounds = bounds
-        headlessTargetElement = targetElement
+        headlessTarget = target
 
         SelectionOverlayController.shared.showOverlay(at: bounds)
 
         viewModel.inputText = text
         viewModel.activeTriggerMode = .rewrite
+        // The clipboard is only touched if the replacement cannot be made.
+        viewModel.copiesPolishResultAutomatically = false
 
         viewModel.onPolishFinished = { [weak self] polishedText in
             guard let self = self, self.isHeadlessPolishActive else { return }
             self.isHeadlessPolishActive = false
             SelectionOverlayController.shared.hideOverlay()
 
-            let targetElem = self.headlessTargetElement
+            let target = self.headlessTarget
             let targetBounds = self.headlessTargetBounds ?? bounds
-            self.headlessTargetElement = nil
+            self.headlessTarget = nil
             self.headlessTargetBounds = nil
 
-            let outcome = InPlaceTextReplacer.replaceSelectedText(
-                with: polishedText,
-                targetElement: targetElem
-            )
+            let outcome = InPlaceTextReplacer.replaceSelectedText(with: polishedText, target: target)
+            let message: String
             switch outcome {
             case .success:
-                break
+                return
             case .uneditableTarget:
-                SelectionOverlayController.shared.showErrorHUD(
-                    message: "Selected text is read-only. Polished text copied to clipboard.",
-                    near: targetBounds
-                )
+                message = "Selected text is read-only. Polished text copied to clipboard."
+            case .targetChanged:
+                message = "App or selection changed. Polished text copied to clipboard."
             case .failed:
-                SelectionOverlayController.shared.showErrorHUD(
-                    message: "Could not replace text. Polished text copied to clipboard.",
-                    near: targetBounds
-                )
+                message = "Could not replace text. Polished text copied to clipboard."
             }
+            SelectionOverlayController.shared.showErrorHUD(message: message, near: targetBounds)
         }
 
         viewModel.onPolishFailed = { [weak self] errorMsg in
@@ -751,7 +759,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             SelectionOverlayController.shared.hideOverlay()
 
             let targetBounds = self.headlessTargetBounds ?? bounds
-            self.headlessTargetElement = nil
+            self.headlessTarget = nil
             self.headlessTargetBounds = nil
 
             SelectionOverlayController.shared.showErrorHUD(
@@ -768,7 +776,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         isHeadlessPolishActive = false
         viewModel.cancelPolishTask()
         SelectionOverlayController.shared.hideOverlay()
-        headlessTargetElement = nil
+        headlessTarget = nil
         headlessTargetBounds = nil
     }
 
@@ -810,96 +818,56 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrame(NSRect(x: round(originX), y: round(originY), width: panelWidth, height: panelHeight), display: true, animate: false)
     }
 
+    private struct SelectionCapture {
+        var text: String?
+        var bounds: NSRect
+        /// Set only when the selection was read through Accessibility and can be re-verified.
+        var target: ReplacementTarget?
+        /// True when the text came from a simulated Cmd+C.
+        var requiresConfirmation = false
+    }
+
     /// Captures selected text and converts its AX screen bounds to AppKit desktop coordinates
-    private func captureSelectedTextAndBounds() -> (text: String?, bounds: NSRect, focusedElement: AXUIElement?) {
+    private func captureSelectedTextAndBounds() -> SelectionCapture {
         let mouseLocation = NSEvent.mouseLocation
         let fallbackRect = NSRect(x: mouseLocation.x - 10, y: mouseLocation.y - 10, width: 20, height: 20)
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 
-        let systemWide = AXUIElementCreateSystemWide()
+        let focusedElement = InPlaceTextReplacer.currentFocusedElement()
+        let role = focusedElement.flatMap { InPlaceTextReplacer.stringAttribute(kAXRoleAttribute, of: $0) }
+        let subrole = focusedElement.flatMap { InPlaceTextReplacer.stringAttribute(kAXSubroleAttribute, of: $0) }
 
-        // 1. Try focused application -> focused UI element
-        var focusedElement: AXUIElement?
-        var focusedApp: AnyObject?
-        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &focusedApp) == .success,
-           let app = focusedApp {
-            var focusedUIElement: AnyObject?
-            if AXUIElementCopyAttributeValue(app as! AXUIElement, kAXFocusedUIElementAttribute as CFString, &focusedUIElement) == .success,
-               let elem = focusedUIElement {
-                focusedElement = (elem as! AXUIElement)
-            }
+        var capture = SelectionCapture(bounds: fallbackRect)
+
+        // Never read from password fields.
+        if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+            return capture
         }
-
-        // 2. Try system-wide focused UI element directly
-        if focusedElement == nil {
-            var directElem: AnyObject?
-            if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &directElem) == .success,
-               let elem = directElem {
-                focusedElement = (elem as! AXUIElement)
-            }
-        }
-
-        var selectedText: String? = nil
-        var calculatedBounds: NSRect? = nil
 
         if let elem = focusedElement {
-            // Helper to extract text from a single element
-            func extractText(from targetElem: AXUIElement) -> String? {
-                // 1. Direct kAXSelectedTextAttribute
-                var selectedTextValue: AnyObject?
-                if AXUIElementCopyAttributeValue(targetElem, kAXSelectedTextAttribute as CFString, &selectedTextValue) == .success,
-                   let text = selectedTextValue as? String {
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        return trimmed
-                    }
+            // Focused element first, then up to 3 parents (common in web views / compound controls)
+            var candidate = elem
+            for level in 0...3 {
+                if level > 0 {
+                    guard let parent = InPlaceTextReplacer.elementAttribute(kAXParentAttribute, of: candidate) else { break }
+                    candidate = parent
                 }
-
-                // 2. Range-based extraction
-                var selectedRangeVal: AnyObject?
-                let rangeResult = AXUIElementCopyAttributeValue(targetElem, kAXSelectedTextRangeAttribute as CFString, &selectedRangeVal)
-                if rangeResult == .success, let rangeAX = selectedRangeVal, CFGetTypeID(rangeAX) == AXValueGetTypeID() {
-                    let axRange = rangeAX as! AXValue
-
-                    // Parameterized string for range (Safari, WebKit, Pages, TextEdit)
-                    var strVal: AnyObject?
-                    let strResult = AXUIElementCopyParameterizedAttributeValue(
-                        targetElem,
-                        kAXStringForRangeParameterizedAttribute as CFString,
-                        axRange,
-                        &strVal
-                    )
-                    if strResult == .success, let text = strVal as? String {
-                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            return trimmed
-                        }
+                if let rawText = InPlaceTextReplacer.selectedText(of: candidate) {
+                    capture.text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let pid = frontmostPID {
+                        capture.target = ReplacementTarget(
+                            focusedElement: elem,
+                            textElement: candidate,
+                            snapshot: SelectionSnapshot(
+                                frontmostPID: pid,
+                                text: rawText,
+                                range: InPlaceTextReplacer.selectedRange(of: candidate)
+                            )
+                        )
                     }
-
-                    // Sliced kAXValueAttribute (Chromium, TextFields, Electron)
-                    var cfRange = CFRange()
-                    if AXValueGetValue(axRange, .cfRange, &cfRange) && cfRange.length > 0 {
-                        var valAttr: AnyObject?
-                        if AXUIElementCopyAttributeValue(targetElem, kAXValueAttribute as CFString, &valAttr) == .success {
-                            let rawString = (valAttr as? String) ?? ((valAttr as? NSAttributedString)?.string)
-                            if let fullText = rawString {
-                                let nsString = fullText as NSString
-                                if cfRange.location >= 0 && cfRange.location + cfRange.length <= nsString.length {
-                                    let sub = nsString.substring(with: NSRange(location: cfRange.location, length: cfRange.length))
-                                    let trimmed = sub.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    if !trimmed.isEmpty {
-                                        return trimmed
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    break
                 }
-
-                return nil
             }
-
-            // Attempt extraction on focused element
-            selectedText = extractText(from: elem)
 
             // Extract bounds from focused element if available
             var selectedRangeVal: AnyObject?
@@ -917,45 +885,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     if AXValueGetValue(bVal as! AXValue, .cgRect, &axRect) && axRect.width > 0 && axRect.height > 0 {
                         let primaryScreenHeight = NSScreen.screens.first?.frame.height ?? 0
                         let appKitY = primaryScreenHeight - axRect.origin.y - axRect.height
-                        calculatedBounds = NSRect(x: axRect.origin.x, y: appKitY, width: axRect.width, height: axRect.height)
-                    }
-                }
-            }
-
-            // Traverse up to 3 parent levels if text still not found (common in web views / compound controls)
-            if selectedText == nil {
-                var currentElem = elem
-                for _ in 0..<3 {
-                    var parentVal: AnyObject?
-                    if AXUIElementCopyAttributeValue(currentElem, kAXParentAttribute as CFString, &parentVal) == .success,
-                       let parent = parentVal {
-                        let parentElem = parent as! AXUIElement
-                        if let parentText = extractText(from: parentElem) {
-                            selectedText = parentText
-                            focusedElement = parentElem
-                            break
-                        }
-                        currentElem = parentElem
-                    } else {
-                        break
+                        capture.bounds = NSRect(x: axRect.origin.x, y: appKitY, width: axRect.width, height: axRect.height)
                     }
                 }
             }
         }
 
-        // Fallback: Universal Synthetic Cmd+C Copy when AX APIs do not expose selection
-        if selectedText == nil || selectedText!.isEmpty {
-            if let copied = copySelectedTextViaSyntheticCommandC() {
-                selectedText = copied
-            }
+        // Fallback: synthetic Cmd+C when AX APIs do not expose the selection
+        if capture.text == nil,
+           SyntheticCopyPolicy.mayCopy(
+               isSecureInputActive: IsSecureEventInputEnabled(),
+               role: role,
+               subrole: subrole,
+               selectedRangeLength: focusedElement.flatMap { InPlaceTextReplacer.selectedRange(of: $0)?.length }
+           ),
+           let copied = copySelectedTextViaSyntheticCommandC() {
+            capture.text = copied
+            capture.requiresConfirmation = true
         }
 
-        return (selectedText, calculatedBounds ?? fallbackRect, focusedElement)
+        return capture
     }
 
-    /// Universal fallback: simulates Cmd+C to capture highlighted text when Accessibility APIs do not expose selection.
+    /// Simulates Cmd+C to capture highlighted text, then puts the previous clipboard back.
     private func copySelectedTextViaSyntheticCommandC() -> String? {
         let pasteboard = NSPasteboard.general
+        let previousItems = ClipboardGuard.snapshot(of: pasteboard)
         let initialChangeCount = pasteboard.changeCount
 
         let source = CGEventSource(stateID: .combinedSessionState)
@@ -977,12 +932,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         for _ in 0..<15 {
             usleep(10_000)
             if pasteboard.changeCount != initialChangeCount {
-                if let str = pasteboard.string(forType: .string) {
+                // Skip entries a password manager marked as concealed
+                let isConcealed = pasteboard.types?.contains(ClipboardGuard.concealedType) ?? false
+                if !isConcealed, let str = pasteboard.string(forType: .string) {
                     let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         copiedString = trimmed
                     }
                 }
+                ClipboardGuard.restore(previousItems, to: pasteboard)
                 break
             }
         }
@@ -1011,6 +969,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var polishedCopied: Bool = false
     @Published var polishErrorMessage: String = ""
     @Published var activeTriggerMode: ActionTriggerMode = .translate
+    /// Set when the text came from a simulated copy and has not been sent yet.
+    @Published var needsSendConfirmation: Bool = false
+    var copiesPolishResultAutomatically: Bool = true
 
     // Backward compatibility aliases
     var isTranslating: Bool {
@@ -1051,7 +1012,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     private var polishErrorBuffer = Data()
     private var polishStatusCode: Int = 200
     private var polishIsEventStream: Bool = false
-    private var polishReceivedDone: Bool = false
+    private var polishStream = PolishStreamAccumulator()
     private var polishToastWorkItem: DispatchWorkItem?
 
     // Polish completion callbacks for Headless In-Place Replacement
@@ -1061,7 +1022,6 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     override init() {
         super.init()
         do {
-            try KeychainHelper.shared.migrateLegacyKeyIfNeeded()
             let provider = AIProvider.current
             self.activeProvider = provider
             self.requestProvider = provider
@@ -1072,8 +1032,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
             self.apiKey = ""
         }
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 20.0
+        let config = ProviderNetworking.makeConfiguration(timeout: 20.0)
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: OperationQueue.main)
     }
 
@@ -1167,10 +1126,13 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         polishedCopied = false
         polishErrorMessage = ""
         activeTriggerMode = .translate
+        needsSendConfirmation = false
+        copiesPolishResultAutomatically = true
     }
 
     func runTranslate() {
         guard !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        needsSendConfirmation = false
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
         cancelInFlightTask()
@@ -1346,6 +1308,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     func runProfessionalPolishAndCopy() {
         guard !isPolishing, !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
+        needsSendConfirmation = false
         cancelPolishTask()
 
         let provider = AIProvider.current
@@ -1385,7 +1348,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         polishedAutoCopiedToast = false
         polishStatusCode = 200
         polishIsEventStream = false
-        polishReceivedDone = false
+        polishStream = PolishStreamAccumulator()
         polishStreamBuffer.removeAll()
         polishErrorBuffer.removeAll()
 
@@ -1427,9 +1390,11 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
     private func autoCopyPolishedText(_ text: String) {
         guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        ClipboardGuard.writeProtected(text, to: .general)
+        showCopiedConfirmation()
+    }
 
+    private func showCopiedConfirmation() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.polishedCopied = true
@@ -1453,7 +1418,10 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
     func copyPolishedText() {
         guard !polishedOutputText.isEmpty else { return }
-        autoCopyPolishedText(polishedOutputText)
+        // An explicit Copy click is a normal clipboard write.
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(polishedOutputText, forType: .string)
+        showCopiedConfirmation()
     }
 
     private func sanitizePolishedText(_ text: String) -> String {
@@ -1492,10 +1460,16 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
             result = String(result.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        return result
+        return ReplacementGate.removingControlCharacters(result)
     }
 
     // MARK: - URLSessionDataDelegate (HTTP Status & Multibyte UTF-8 SSE Streaming)
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        // Never carry a request (and its API key) to another origin.
+        let allowed = ProviderNetworking.allowsRedirect(from: task.originalRequest?.url, to: request.url)
+        completionHandler(allowed ? request : nil)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let taskDesc = dataTask.taskDescription else {
             completionHandler(.cancel)
@@ -1525,7 +1499,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
                 if !(200...299).contains(code) {
                     self.isLoading = false
-                    self.errorMessage = formatErrorMessage(for: self.requestProvider, code: code)
+                    self.errorMessage = ProviderErrorPresenter.userMessage(provider: self.requestProvider, statusCode: code, isQuota: false)
                 } else if !isStream {
                     let name = self.requestProvider.displayName
                     self.errorMessage = "\(name) API error: Unexpected non-streaming response."
@@ -1539,11 +1513,10 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
                 if !(200...299).contains(code) {
                     self.isPolishing = false
-                    self.polishErrorMessage = formatErrorMessage(for: self.activeProvider, code: code)
+                    self.polishErrorMessage = ProviderErrorPresenter.userMessage(provider: self.activeProvider, statusCode: code, isQuota: false)
                 } else if !isStream {
                     let name = self.activeProvider.displayName
-                    self.polishErrorMessage = "\(name) API error: Unexpected non-streaming response."
-                    self.cancelPolishTask()
+                    self.failPolish("\(name) API error: Unexpected non-streaming response.")
                     completionHandler(.cancel)
                     return
                 }
@@ -1552,65 +1525,38 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         completionHandler(.allow)
     }
 
-    private func formatErrorMessage(for provider: AIProvider, code: Int) -> String {
-        let name = provider.displayName
-        switch code {
-        case 400:
-            if provider == .gemini {
-                return "\(name) API error (400): Invalid or unauthorized API key."
-            } else {
-                return "\(name) API error (400): Bad request."
-            }
-        case 401:
-            return "\(name) API error (401): Invalid or unauthorized API key."
-        case 403:
-            return "\(name) API error (403): Access forbidden or restricted API key."
-        case 429:
-            return "\(name) API error (429): Rate limit or quota exceeded. Try again shortly."
-        default:
-            return "\(name) API error (\(code)): Unable to complete request."
+    /// Logs the provider's own error text locally and returns a fixed message for the UI.
+    private func presentableError(from body: Data, provider: AIProvider, statusCode: Int) -> String {
+        if !body.isEmpty {
+            let detail = ProviderErrorPresenter.redactedLogDetail(String(decoding: body.prefix(4096), as: UTF8.self))
+            NSLog("[Glossa] %@ error %d: %@", provider.displayName, statusCode, detail)
         }
+        return ProviderErrorPresenter.userMessage(
+            provider: provider,
+            statusCode: statusCode,
+            isQuota: ProviderErrorPresenter.isQuotaError(body: body)
+        )
     }
 
-    private func parseErrorMessage(from data: Data, provider: AIProvider, statusCode: Int) -> String? {
-        guard !data.isEmpty else { return nil }
-        let name = provider.displayName
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            var extractedMessage: String?
-            var extractedCode: String?
+    private func presentableStreamError(code: String?, message: String, provider: AIProvider) -> String {
+        NSLog("[Glossa] %@ stream error: %@", provider.displayName, ProviderErrorPresenter.redactedLogDetail(message))
+        return ProviderErrorPresenter.userMessage(
+            provider: provider,
+            statusCode: nil,
+            isQuota: ProviderErrorPresenter.isQuotaError(code: code, message: message)
+        )
+    }
 
-            if let errorObj = json["error"] as? [String: Any] {
-                extractedMessage = errorObj["message"] as? String
-                if let codeStr = errorObj["code"] as? String {
-                    extractedCode = codeStr
-                } else if let codeInt = errorObj["code"] as? Int {
-                    extractedCode = String(codeInt)
-                }
-            } else if let errorStr = json["error"] as? String {
-                extractedMessage = errorStr
-            } else if let msgStr = json["message"] as? String {
-                extractedMessage = msgStr
-            }
-
-            if let msg = extractedMessage, !msg.isEmpty {
-                if extractedCode == "insufficient_quota" || msg.lowercased().contains("quota") {
-                    let billingUrl: String
-                    switch provider {
-                    case .openAI:
-                        billingUrl = "platform.openai.com/account/billing"
-                    case .gemini:
-                        billingUrl = "aistudio.google.com"
-                    case .groq:
-                        billingUrl = "console.groq.com"
-                    }
-                    return "\(name) API error: You have exceeded your account quota. Check billing at \(billingUrl)."
-                }
-                return "\(name) API error (\(statusCode)): \(msg)"
-            }
-        } else if let plainText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !plainText.isEmpty {
-            return "\(name) API error (\(statusCode)): \(plainText)"
+    /// Ends the polish request as a failure. Partial output is discarded so it can
+    /// neither replace the selection nor be copied.
+    private func failPolish(_ message: String) {
+        let failed = onPolishFailed
+        cancelPolishTask()
+        polishedOutputText = ""
+        polishErrorMessage = message
+        DispatchQueue.main.async {
+            failed?(message)
         }
-        return nil
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -1631,9 +1577,6 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
                     let remainingSpace = maxErrorBufferSize - errorDataBuffer.count
                     let slice = data.prefix(remainingSpace)
                     errorDataBuffer.append(slice)
-                }
-                if let detailedMsg = parseErrorMessage(from: errorDataBuffer, provider: self.requestProvider, statusCode: self.responseStatusCode) {
-                    self.errorMessage = detailedMsg
                 }
                 return
             }
@@ -1677,9 +1620,6 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
                     let slice = data.prefix(remainingSpace)
                     polishErrorBuffer.append(slice)
                 }
-                if let detailedMsg = parseErrorMessage(from: polishErrorBuffer, provider: self.activeProvider, statusCode: self.polishStatusCode) {
-                    self.polishErrorMessage = detailedMsg
-                }
                 return
             }
 
@@ -1692,12 +1632,12 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
                 polishStreamBuffer.removeSubrange(0...newlineIndex)
 
                 if lineData.count > maxStreamBufferSize {
-                    self.polishErrorMessage = "Line exceeded maximum allowed size."
-                    self.cancelPolishTask()
+                    self.failPolish("Line exceeded maximum allowed size.")
                     return
                 }
 
                 guard let lineStr = String(data: lineData, encoding: .utf8) else {
+                    polishStream.markMalformed()
                     continue
                 }
 
@@ -1705,63 +1645,25 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
             }
 
             if polishStreamBuffer.count > maxStreamBufferSize {
-                self.polishErrorMessage = "Stream buffer tail exceeded maximum allowed size."
-                self.cancelPolishTask()
+                self.failPolish("Stream buffer tail exceeded maximum allowed size.")
                 return
             }
         }
     }
 
     private func processPolishSSELine(_ line: String) {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.hasPrefix(":") { return }
+        let previousLength = polishStream.text.utf8.count
+        polishStream.consume(line: line)
 
-        if trimmed == "data: [DONE]" {
-            self.polishReceivedDone = true
-            self.isPolishing = false
+        if let error = polishStream.providerError {
+            failPolish(presentableStreamError(code: error.code, message: error.message, provider: self.activeProvider))
             return
         }
-
-        if trimmed.hasPrefix("data: ") {
-            let jsonStr = String(trimmed.dropFirst(6))
-            guard let jsonData = jsonStr.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
-                return
-            }
-
-            // Check for API-level error returned within stream
-            if let errorObj = json["error"] as? [String: Any], let msg = errorObj["message"] as? String {
-                let code = errorObj["code"] as? String
-                let name = self.activeProvider.displayName
-                if code == "insufficient_quota" || msg.lowercased().contains("quota") {
-                    let billingUrl: String
-                    switch self.activeProvider {
-                    case .openAI:
-                        billingUrl = "platform.openai.com/account/billing"
-                    case .gemini:
-                        billingUrl = "aistudio.google.com"
-                    case .groq:
-                        billingUrl = "console.groq.com"
-                    }
-                    self.polishErrorMessage = "\(name) API error: You have exceeded your account quota. Check billing at \(billingUrl)."
-                } else {
-                    self.polishErrorMessage = "\(name) API error: \(msg)"
-                }
-                let err = self.polishErrorMessage
-                let failed = self.onPolishFailed
-                self.cancelPolishTask()
-                DispatchQueue.main.async {
-                    failed?(err)
-                }
-                return
-            }
-
-            if let choices = json["choices"] as? [[String: Any]], let first = choices.first {
-                if let delta = first["delta"] as? [String: Any],
-                   let content = delta["content"] as? String {
-                    self.polishedOutputText.append(content)
-                }
-            }
+        if polishStream.text.utf8.count != previousLength {
+            polishedOutputText = polishStream.text
+        }
+        if polishStream.receivedDone {
+            isPolishing = false
         }
     }
 
@@ -1785,22 +1687,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
             // Check for API-level error returned within stream
             if let errorObj = json["error"] as? [String: Any], let msg = errorObj["message"] as? String {
-                let code = errorObj["code"] as? String
-                let name = self.requestProvider.displayName
-                if code == "insufficient_quota" || msg.lowercased().contains("quota") {
-                    let billingUrl: String
-                    switch self.requestProvider {
-                    case .openAI:
-                        billingUrl = "platform.openai.com/account/billing"
-                    case .gemini:
-                        billingUrl = "aistudio.google.com"
-                    case .groq:
-                        billingUrl = "console.groq.com"
-                    }
-                    self.errorMessage = "\(name) API error: You have exceeded your account quota. Check billing at \(billingUrl)."
-                } else {
-                    self.errorMessage = "\(name) API error: \(msg)"
-                }
+                self.errorMessage = presentableStreamError(code: errorObj["code"] as? String, message: msg, provider: self.requestProvider)
                 self.cancelInFlightTask()
                 return
             }
@@ -1841,9 +1728,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
             // If non-2xx status, parse the accumulated complete JSON error body
             if !(200...299).contains(responseStatusCode) {
-                if let detailedMsg = parseErrorMessage(from: errorDataBuffer, provider: self.requestProvider, statusCode: self.responseStatusCode) {
-                    self.errorMessage = detailedMsg
-                }
+                self.errorMessage = presentableError(from: errorDataBuffer, provider: self.requestProvider, statusCode: self.responseStatusCode)
                 errorDataBuffer.removeAll()
                 return
             }
@@ -1872,58 +1757,45 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
             if let error = error as NSError? {
                 if error.code == NSURLErrorCancelled { return }
-                self.polishErrorMessage = error.localizedDescription
-                let msg = self.polishErrorMessage
-                let failed = self.onPolishFailed
-                DispatchQueue.main.async {
-                    failed?(msg)
-                }
+                failPolish(error.localizedDescription)
                 return
             }
 
             if !(200...299).contains(polishStatusCode) {
-                if let detailedMsg = parseErrorMessage(from: polishErrorBuffer, provider: self.activeProvider, statusCode: self.polishStatusCode) {
-                    self.polishErrorMessage = detailedMsg
-                }
-                polishErrorBuffer.removeAll()
-                let msg = self.polishErrorMessage
-                let failed = self.onPolishFailed
-                DispatchQueue.main.async {
-                    failed?(msg)
-                }
+                failPolish(presentableError(from: polishErrorBuffer, provider: self.activeProvider, statusCode: self.polishStatusCode))
                 return
             }
 
             if !polishStreamBuffer.isEmpty {
                 if let trailingStr = String(data: polishStreamBuffer, encoding: .utf8) {
                     processPolishSSELine(trailingStr)
+                } else {
+                    polishStream.markMalformed()
                 }
                 polishStreamBuffer.removeAll()
             }
+            // The trailing line may already have failed the request
+            guard taskDesc == polishRequestId.uuidString else { return }
 
-            if (200...299).contains(polishStatusCode) && polishErrorMessage.isEmpty {
-                if polishedOutputText.isEmpty {
-                    self.polishErrorMessage = "Stream completed with empty output."
-                    let msg = self.polishErrorMessage
-                    let failed = self.onPolishFailed
-                    DispatchQueue.main.async {
-                        failed?(msg)
-                    }
+            let text = sanitizePolishedText(polishStream.text)
+            guard polishStream.isCleanCompletion, !text.isEmpty else {
+                if polishStream.finishReason == "length" {
+                    failPolish("AI reply hit the length limit. Nothing was replaced or copied.")
+                } else if polishStream.receivedDone && text.isEmpty {
+                    failPolish("Stream completed with empty output.")
                 } else {
-                    self.polishedOutputText = sanitizePolishedText(self.polishedOutputText)
-                    let text = self.polishedOutputText
-                    autoCopyPolishedText(text)
-                    let finished = self.onPolishFinished
-                    DispatchQueue.main.async {
-                        finished?(text)
-                    }
+                    failPolish("AI reply was incomplete. Nothing was replaced or copied.")
                 }
-            } else if !polishErrorMessage.isEmpty {
-                let msg = self.polishErrorMessage
-                let failed = self.onPolishFailed
-                DispatchQueue.main.async {
-                    failed?(msg)
-                }
+                return
+            }
+
+            self.polishedOutputText = text
+            if copiesPolishResultAutomatically {
+                autoCopyPolishedText(text)
+            }
+            let finished = self.onPolishFinished
+            DispatchQueue.main.async {
+                finished?(text)
             }
         }
     }
@@ -2117,6 +1989,35 @@ struct InlinePopoverView: View {
                 }
             }
 
+            // Confirmation before sending text obtained by a simulated copy
+            if vm.needsSendConfirmation {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Check the copied text. Nothing has been sent yet.")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.secondary)
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(vm.inputText)
+                            .font(.system(size: 12))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 60)
+                    Button(vm.activeTriggerMode == .rewrite
+                           ? "Send to \(vm.activeProvider.displayName) & Polish"
+                           : "Send to \(vm.activeProvider.displayName) & Translate") {
+                        if vm.activeTriggerMode == .rewrite {
+                            vm.runProfessionalPolishAndCopy()
+                        } else {
+                            vm.runTranslate()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(8)
+                .background(Color.secondary.opacity(0.08))
+                .cornerRadius(8)
+            }
+
             // Preserved Sinhala Translation Card
             if !vm.outputText.isEmpty || vm.isLoading || !vm.errorMessage.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -2174,7 +2075,7 @@ struct InlinePopoverView: View {
             }
 
             // Action Bar: Make Professional Button
-            if !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !vm.needsSendConfirmation && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 HStack {
                     Button(action: {
                         vm.runProfessionalPolishAndCopy()
@@ -2332,7 +2233,9 @@ struct InlinePopoverView: View {
 
             // Subdued Hint
             HStack {
-                Text(vm.isManualInputMode && vm.outputText.isEmpty && vm.polishedOutputText.isEmpty
+                Text(vm.needsSendConfirmation
+                    ? "Esc to dismiss"
+                    : vm.isManualInputMode && vm.outputText.isEmpty && vm.polishedOutputText.isEmpty
                     ? (vm.activeTriggerMode == .rewrite ? "Press ↵ to polish • Esc to dismiss" : "Press ↵ to translate • ⌥↵ to polish • Esc to dismiss")
                     : "⌥↵ to polish • Click text to copy • Esc to dismiss")
                     .font(.system(size: 9.5))

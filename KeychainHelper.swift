@@ -71,15 +71,12 @@ public final class KeychainHelper {
         return accounts
     }
 
-    public static var legacyVaultPath: String {
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/OpenBot/agent-api-keys/.vault/GROQ_API_KEY")
-            .path
-    }
+    /// Requested class for stored keys; items are never marked synchronizable.
+    /// macOS ignores this attribute in the file-based login keychain that ad-hoc signed builds
+    /// use. It takes effect only with the data-protection keychain, which needs a Developer ID
+    /// signature and entitlement.
+    public static var itemAccessibility: CFString { kSecAttrAccessibleWhenUnlockedThisDeviceOnly }
 
-    // Migration flags
-    private static let legacyMigrationFlagKey = "com.glossa.macos.hasMigratedLegacyKey"
-    private static let migrationV2FlagKey = "com.glossa.macos.hasMigratedVaultV2"
     // Explicit deletion flag to respect intentional user key removal
     static let explicitDeletionFlagKey = "com.glossa.macos.hasExplicitlyDeletedKey"
     static let legacyExplicitDeletionFlagKey = "com.lingobar.macos.hasExplicitlyDeletedKey"
@@ -360,39 +357,6 @@ public final class KeychainHelper {
         fallbackRecoveryWarning = nil
     }
 
-    /// Indicates whether a valid non-empty key exists in the legacy vault file.
-    public var isLegacyVaultKeyAvailable: Bool {
-        guard FileManager.default.fileExists(atPath: Self.legacyVaultPath) else {
-            return false
-        }
-        guard let raw = try? String(contentsOfFile: Self.legacyVaultPath, encoding: .utf8) else {
-            return false
-        }
-        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// Reads the raw key string from the legacy vault file without saving it directly to Keychain.
-    public func readLegacyVaultKey() throws -> String {
-        guard FileManager.default.fileExists(atPath: Self.legacyVaultPath) else {
-            throw KeychainError.itemNotFound
-        }
-        let raw = try String(contentsOfFile: Self.legacyVaultPath, encoding: .utf8)
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw KeychainError.invalidData
-        }
-        return trimmed
-    }
-
-    /// Explicitly imports the key from the legacy vault file into Keychain.
-    @discardableResult
-    public func importLegacyVaultKey(account: String = defaultAccount, service: String = defaultService) throws -> String {
-        let trimmed = try readLegacyVaultKey()
-        try saveKey(trimmed, account: account, service: service)
-        UserDefaults.standard.set(true, forKey: Self.migrationV2FlagKey)
-        return trimmed
-    }
-
     /// Saves or updates the API key in the macOS Keychain under the specified account and service.
     /// Throws KeychainError on failure. Never stores keys in unencrypted plaintext.
     public func saveKey(_ key: String, account: String = defaultAccount, service: String = defaultService) throws {
@@ -413,7 +377,7 @@ public final class KeychainHelper {
             // Item exists: update with SecItemUpdate
             let updateAttributes: [String: Any] = [
                 kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+                kSecAttrAccessible as String: Self.itemAccessibility
             ]
             let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
             guard updateStatus == errSecSuccess else {
@@ -423,14 +387,15 @@ public final class KeychainHelper {
             // Item does not exist: add new item
             var attributes = query
             attributes[kSecValueData as String] = data
-            attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            attributes[kSecAttrAccessible as String] = Self.itemAccessibility
+            attributes[kSecAttrSynchronizable as String] = false
 
             let addStatus = SecItemAdd(attributes as CFDictionary, nil)
             if addStatus == errSecDuplicateItem {
                 // In case of concurrent write, fallback to SecItemUpdate
                 let updateAttributes: [String: Any] = [
                     kSecValueData as String: data,
-                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+                    kSecAttrAccessible as String: Self.itemAccessibility
                 ]
                 let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
                 guard updateStatus == errSecSuccess else {
@@ -575,40 +540,5 @@ public final class KeychainHelper {
                 }
             }
         }
-    }
-
-    /// Performs a one-time migration from the legacy vault file if Keychain has no existing key.
-    /// If hasMigratedLegacyKey, hasExplicitlyDeletedKey, or migrationV2FlagKey is true,
-    /// it does NOT automatically re-import (avoids guessing).
-    /// Ambiguous states are resolved in SettingsView via explicit user action using importLegacyVaultKey().
-    public func migrateLegacyKeyIfNeeded(account: String = defaultAccount, service: String = defaultService) throws {
-        // 1. If user explicitly deleted their key, legacy migration was marked, or V2 migration was marked, do not auto re-import
-        if UserDefaults.standard.bool(forKey: Self.explicitDeletionFlagKey) ||
-           UserDefaults.standard.bool(forKey: Self.legacyExplicitDeletionFlagKey) ||
-           UserDefaults.standard.bool(forKey: Self.legacyMigrationFlagKey) ||
-           UserDefaults.standard.bool(forKey: "com.lingobar.macos.hasMigratedLegacyKey") ||
-           UserDefaults.standard.bool(forKey: Self.migrationV2FlagKey) ||
-           UserDefaults.standard.bool(forKey: "com.lingobar.macos.hasMigratedVaultV2") {
-            return
-        }
-
-        // 2. Read Keychain explicitly: throws KeychainError on failure
-        let existingKey = try getKey(account: account, service: service)
-
-        // 3. If Keychain already contains a valid key, mark flag and return
-        if let existing = existingKey, !existing.isEmpty {
-            UserDefaults.standard.set(true, forKey: Self.migrationV2FlagKey)
-            return
-        }
-
-        // 4. Initial clean migration from legacy vault file
-        if FileManager.default.fileExists(atPath: Self.legacyVaultPath) {
-            let raw = try String(contentsOfFile: Self.legacyVaultPath, encoding: .utf8)
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                try saveKey(trimmed, account: account, service: service)
-            }
-        }
-        UserDefaults.standard.set(true, forKey: Self.migrationV2FlagKey)
     }
 }

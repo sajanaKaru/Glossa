@@ -18,6 +18,7 @@ REQUIRED_SOURCES=(
     "AboutView.swift"
     "InPlaceTextReplacer.swift"
     "SelectionOverlayController.swift"
+    "SecurityPolicy.swift"
     "Info.plist"
     "Resources/AppIcon.icns"
 )
@@ -35,7 +36,7 @@ echo "==> [Preflight] All required sources verified."
 rm -rf "LingoBar" "LingoBar.app"
 
 echo "==> Building ${APP_NAME} binary with swiftc..."
-swiftc -parse-as-library main.swift AIProvider.swift KeychainHelper.swift SettingsView.swift UserGuideView.swift LaunchAtLoginHelper.swift AboutView.swift InPlaceTextReplacer.swift SelectionOverlayController.swift -o "${APP_NAME}"
+swiftc -parse-as-library main.swift AIProvider.swift KeychainHelper.swift SettingsView.swift UserGuideView.swift LaunchAtLoginHelper.swift AboutView.swift InPlaceTextReplacer.swift SelectionOverlayController.swift SecurityPolicy.swift -o "${APP_NAME}"
 
 echo "==> Assembling bundle in staging directory..."
 rm -rf ".build_staging"
@@ -52,10 +53,14 @@ if [ ! -f "${STAGING_MACOS}/${APP_NAME}" ] || [ ! -f "${STAGING_CONTENTS}/Info.p
 fi
 
 echo "==> Signing staged bundle with designated requirement..."
-codesign --force --deep -s - -i "com.glossa.macos" --requirements '=designated => identifier "com.glossa.macos"' "${STAGING_DIR}"
+codesign --force --deep -o runtime -s - -i "com.glossa.macos" --requirements '=designated => identifier "com.glossa.macos"' "${STAGING_DIR}"
 
 echo "==> Verifying signature on staged bundle before promotion..."
 codesign --verify --deep --strict "${STAGING_DIR}"
+if ! codesign --display --verbose=2 "${STAGING_DIR}" 2>&1 | grep -E 'flags=0x[0-9a-f]+\([^)]*runtime' >/dev/null; then
+    echo "ERROR: Hardened runtime flag is missing from the signature!" >&2
+    exit 1
+fi
 
 BACKUP_BUNDLE="${APP_BUNDLE}.backup.$$"
 

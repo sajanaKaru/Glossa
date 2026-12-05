@@ -10,6 +10,12 @@ public enum KeyConnectionStatus: Equatable {
 }
 
 public struct SettingsView: View {
+    private static let validationSession = URLSession(
+        configuration: ProviderNetworking.makeConfiguration(timeout: 3.0),
+        delegate: SameOriginRedirectDelegate(),
+        delegateQueue: nil
+    )
+
     @Binding public var isPresented: Bool
     public var onKeySaved: (() -> Void)?
 
@@ -27,7 +33,6 @@ public struct SettingsView: View {
     @State private var lastTestedKey: String = ""
     @State private var pendingConflictCandidates: [ConflictCandidate] = []
     @State private var selectedConflictCandidate: ConflictCandidate? = nil
-    @State private var isLegacyVaultAvailable: Bool = false
     @State private var isPerformingProgrammaticClear: Bool = false
     @ObservedObject private var launchHelper = LaunchAtLoginHelper.shared
     @AppStorage("autoReplaceOnPolish") private var autoReplaceOnPolish: Bool = false
@@ -185,19 +190,6 @@ public struct SettingsView: View {
                     .buttonStyle(.plain)
                     .help("Paste from Clipboard")
                 }
-            }
-
-            // Legacy Vault Import option when primary key in Keychain is absent and legacy vault file exists (Groq only)
-            if selectedProvider == .groq && isLegacyVaultAvailable && initialKey.isEmpty {
-                Button(action: importFromLegacyVault) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "square.and.arrow.down")
-                        Text("Import key from legacy vault")
-                    }
-                    .font(.caption)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
 
             // Status Badge and Test Connection
@@ -520,13 +512,11 @@ public struct SettingsView: View {
 
             if selectedProvider == .groq {
                 pendingConflictCandidates = try KeychainHelper.shared.getPendingConflictCandidates()
-                isLegacyVaultAvailable = KeychainHelper.shared.isLegacyVaultKeyAvailable
                 if let warning = KeychainHelper.shared.fallbackRecoveryWarning, errorMessage.isEmpty {
                     errorMessage = warning
                 }
             } else {
                 pendingConflictCandidates = []
-                isLegacyVaultAvailable = false
             }
         } catch {
             enteredKey = ""
@@ -580,20 +570,6 @@ public struct SettingsView: View {
         }
     }
 
-    private func importFromLegacyVault() {
-        cancelInFlightTest()
-        errorMessage = ""
-        do {
-            let vaultKey = try KeychainHelper.shared.readLegacyVaultKey()
-            enteredKey = vaultKey
-            lastTestedKey = ""
-            keyStatus = .unverified
-            isLegacyVaultAvailable = false
-        } catch {
-            errorMessage = "Failed to read legacy key: \(error.localizedDescription)"
-        }
-    }
-
     private func pasteFromClipboard() {
         if let clip = NSPasteboard.general.string(forType: .string) {
             let trimmed = clip.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -618,7 +594,6 @@ public struct SettingsView: View {
             keyStatus = .notConfigured
             pendingConflictCandidates = []
             selectedConflictCandidate = nil
-            isLegacyVaultAvailable = (selectedProvider == .groq) ? KeychainHelper.shared.isLegacyVaultKeyAvailable : false
             onKeySaved?()
         }
         do {
@@ -638,6 +613,12 @@ public struct SettingsView: View {
         }
 
         cancelInFlightTest()
+
+        // Reject a malformed or wrong-provider key before it leaves the Mac
+        if let reason = APIKeyValidator.validationError(for: trimmed, provider: selectedProvider) {
+            keyStatus = .invalid(reason)
+            return
+        }
 
         let requestId = UUID()
         currentTestRequestId = requestId
@@ -678,7 +659,7 @@ public struct SettingsView: View {
         self.currentTestTimeoutWorkItem = timeoutWorkItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeoutWorkItem)
 
-        let task = URLSession.shared.dataTask(with: request) { _, response, error in
+        let task = Self.validationSession.dataTask(with: request) { _, response, error in
             DispatchQueue.main.async {
                 // Generation ID validation to prevent stale callbacks and race conditions
                 guard self.currentTestRequestId == requestId else {
@@ -772,11 +753,6 @@ public struct SettingsView: View {
             initialKey = trimmed
             selectedProvider.selectedModel = selectedModel
             AIProvider.current = selectedProvider
-            if selectedProvider == .groq {
-                UserDefaults.standard.set(true, forKey: "com.glossa.macos.hasMigratedVaultV2")
-                UserDefaults.standard.set(true, forKey: "com.lingobar.macos.hasMigratedVaultV2")
-                isLegacyVaultAvailable = false
-            }
             onKeySaved?()
         } catch {
             errorMessage = "Failed to save key: \(error.localizedDescription)"

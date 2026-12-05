@@ -6,60 +6,150 @@ import Carbon
 enum InPlaceReplacementOutcome: Equatable {
     case success
     case uneditableTarget
+    /// Frontmost app, focused element or selection changed since the shortcut was pressed.
+    case targetChanged
     case failed
+}
+
+/// Where the selection was captured, so it can be re-verified before replacing.
+struct ReplacementTarget {
+    /// Element that had keyboard focus.
+    let focusedElement: AXUIElement
+    /// Element that exposed the selected text (the focused element or one of its parents).
+    let textElement: AXUIElement
+    let snapshot: SelectionSnapshot
 }
 
 /// Two-Tier In-Place Text Replacement Engine for macOS with Strict Editability Detection
 final class InPlaceTextReplacer {
     /// Commits replacement text into the active target application.
     /// - Tier 1: Direct Accessibility attribute write (`kAXSelectedTextAttribute`) for zero-clipboard mutation.
-    /// - Tier 2: Universal synthetic `Cmd + V` paste fallback with clipboard backup.
-    /// - Returns: `InPlaceReplacementOutcome` indicating success, uneditable target, or failure.
+    /// - Tier 2: Synthetic `Cmd + V` paste; the previous clipboard is restored afterwards.
+    /// The frontmost app, focused element and selection are re-verified immediately before each write.
+    /// On any other outcome than `.success` the result is left on the clipboard.
     @discardableResult
     static func replaceSelectedText(
         with text: String,
-        targetElement: AXUIElement?
+        target: ReplacementTarget?
     ) -> InPlaceReplacementOutcome {
+        let text = ReplacementGate.removingControlCharacters(text)
         guard !text.isEmpty else { return .failed }
 
-        // 1. Check if target element is genuinely editable before attempting replacement
-        if !isElementEditable(targetElement) {
-            // Target is read-only or non-interactive (e.g. Preview PDF, static text, uneditable document).
-            // Safely back up the polished text to the clipboard so the user's work is not lost.
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(text, forType: .string)
-            return .uneditableTarget
+        func keepOnClipboard(_ outcome: InPlaceReplacementOutcome) -> InPlaceReplacementOutcome {
+            ClipboardGuard.writeProtected(text, to: .general)
+            return outcome
         }
+
+        guard let target else { return keepOnClipboard(.targetChanged) }
+
+        // Read-only target (e.g. Preview PDF, static text, uneditable document)
+        guard isElementEditable(target.textElement) else { return keepOnClipboard(.uneditableTarget) }
+        guard isTargetUnchanged(target) else { return keepOnClipboard(.targetChanged) }
 
         // Tier 1: Direct Accessibility Attribute Write
-        if let elem = targetElement {
-            let writeResult = AXUIElementSetAttributeValue(
-                elem,
-                kAXSelectedTextAttribute as CFString,
-                text as CFTypeRef
-            )
-            if writeResult == .success {
-                // Tactile physical confirmation for zero-clipboard write
-                NSHapticFeedbackManager.defaultPerformer.perform(
-                    .alignment,
-                    performanceTime: .default
-                )
-                return .success
-            }
-        }
-
-        // Tier 2: Universal Synthetic Cmd+V Paste Fallback
-        let pasted = pasteViaSyntheticCommandV(text)
-        if pasted {
-            NSHapticFeedbackManager.defaultPerformer.perform(
-                .alignment,
-                performanceTime: .default
-            )
+        let writeResult = AXUIElementSetAttributeValue(
+            target.textElement,
+            kAXSelectedTextAttribute as CFString,
+            text as CFTypeRef
+        )
+        if writeResult == .success {
+            // Tactile physical confirmation for zero-clipboard write
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
             return .success
         }
 
-        return .failed
+        // Tier 2: Synthetic Cmd+V Paste Fallback
+        guard isTargetUnchanged(target) else { return keepOnClipboard(.targetChanged) }
+        if pasteViaSyntheticCommandV(text) {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+            return .success
+        }
+
+        return keepOnClipboard(.failed)
+    }
+
+    // MARK: - Selection reading and verification
+
+    /// The element with keyboard focus, asking the focused application first.
+    static func currentFocusedElement() -> AXUIElement? {
+        let systemWide = AXUIElementCreateSystemWide()
+
+        if let app = elementAttribute(kAXFocusedApplicationAttribute, of: systemWide),
+           let element = elementAttribute(kAXFocusedUIElementAttribute, of: app) {
+            return element
+        }
+        return elementAttribute(kAXFocusedUIElementAttribute, of: systemWide)
+    }
+
+    static func elementAttribute(_ attribute: String, of element: AXUIElement) -> AXUIElement? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    static func stringAttribute(_ attribute: String, of element: AXUIElement) -> String? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? String
+    }
+
+    static func selectedRange(of element: AXUIElement) -> NSRange? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(value as! AXValue, .cfRange, &range) else { return nil }
+        return NSRange(location: range.location, length: range.length)
+    }
+
+    /// Untrimmed selected text of one element, or nil if it exposes no non-blank selection.
+    static func selectedText(of element: AXUIElement) -> String? {
+        func nonBlank(_ text: String?) -> String? {
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return text
+        }
+
+        // 1. Direct kAXSelectedTextAttribute
+        if let text = nonBlank(stringAttribute(kAXSelectedTextAttribute, of: element)) {
+            return text
+        }
+
+        // 2. Range-based extraction
+        var rangeValue: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeValue) == .success,
+              let rangeAX = rangeValue, CFGetTypeID(rangeAX) == AXValueGetTypeID() else { return nil }
+
+        // Parameterized string for range (Safari, WebKit, Pages, TextEdit)
+        var stringValue: AnyObject?
+        if AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXStringForRangeParameterizedAttribute as CFString,
+            rangeAX as! AXValue,
+            &stringValue
+        ) == .success, let text = nonBlank(stringValue as? String) {
+            return text
+        }
+
+        // Sliced kAXValueAttribute (Chromium, TextFields, Electron)
+        guard let range = selectedRange(of: element), range.length > 0 else { return nil }
+        var fullValue: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &fullValue) == .success,
+              let full = (fullValue as? String) ?? (fullValue as? NSAttributedString)?.string else { return nil }
+        let nsString = full as NSString
+        guard range.location >= 0, range.location + range.length <= nsString.length else { return nil }
+        return nonBlank(nsString.substring(with: range))
+    }
+
+    static func isTargetUnchanged(_ target: ReplacementTarget) -> Bool {
+        let sameElement = currentFocusedElement().map { CFEqual($0, target.focusedElement) } ?? false
+        let current = TargetState(
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            isSameFocusedElement: sameElement,
+            selectedText: selectedText(of: target.textElement),
+            selectedRange: selectedRange(of: target.textElement)
+        )
+        return ReplacementGate.isUnchanged(captured: target.snapshot, current: current)
     }
 
     /// Determines whether the target accessibility element is genuinely editable.
@@ -167,11 +257,12 @@ final class InPlaceTextReplacer {
         return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
     }
 
-    /// Simulates Cmd+V keystrokes to paste text into target applications that reject AX attribute writes
+    /// Simulates Cmd+V keystrokes to paste text into target applications that reject AX attribute writes.
+    /// The previous clipboard is restored once the target has had time to read it.
     private static func pasteViaSyntheticCommandV(_ text: String) -> Bool {
         let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        let previousItems = ClipboardGuard.snapshot(of: pasteboard)
+        let changeCount = ClipboardGuard.writeProtected(text, to: pasteboard)
 
         let source = CGEventSource(stateID: .combinedSessionState)
         let vKeyCode: CGKeyCode = 9 // Virtual key code for 'V' (kVK_ANSI_V)
@@ -187,6 +278,10 @@ final class InPlaceTextReplacer {
         keyDown.post(tap: .cghidEventTap)
         usleep(15_000) // 15ms settle time
         keyUp.post(tap: .cghidEventTap)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            ClipboardGuard.restore(previousItems, to: pasteboard, ifChangeCountIs: changeCount)
+        }
 
         return true
     }
