@@ -676,9 +676,11 @@ public struct SettingsView: View {
         let targetModel = selectedModel
 
         var request = ConnectionCheck.request(provider: targetProvider, model: targetModel, key: targetKey)
-        request.timeoutInterval = 15.0
+        let timeout = targetProvider.requestTimeout(model: targetModel, standard: 15.0)
+        request.timeoutInterval = timeout
+        let timeoutBadge = "Connection timed out (\(Int(timeout))s)"
 
-        let timeoutWorkItem = DispatchWorkItem { [targetKey, targetProvider] in
+        let timeoutWorkItem = DispatchWorkItem { [targetKey, targetProvider, timeoutBadge] in
             guard self.currentTestRequestId == requestId else {
                 return
             }
@@ -696,10 +698,10 @@ public struct SettingsView: View {
                 return
             }
 
-            self.keyStatus = .invalid("Connection timed out (15s)")
+            self.keyStatus = .invalid(timeoutBadge)
         }
         self.currentTestTimeoutWorkItem = timeoutWorkItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: timeoutWorkItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timeoutWorkItem)
 
         let task = Self.validationSession.dataTask(with: request) { data, response, error in
             DispatchQueue.main.async {
@@ -727,7 +729,7 @@ public struct SettingsView: View {
                     if nsErr.code == NSURLErrorCancelled {
                         return
                     } else if nsErr.code == NSURLErrorTimedOut {
-                        self.keyStatus = .invalid("Connection timed out (15s)")
+                        self.keyStatus = .invalid(timeoutBadge)
                     } else {
                         self.keyStatus = .invalid("Network error")
                     }
@@ -818,5 +820,49 @@ public struct SettingsView: View {
         }
 
         isPresented = false
+    }
+}
+
+// MARK: - Settings window
+
+/// Owns the Settings window. A reopened window gets a fresh view, so notices, errors and unsaved
+/// input from last time are gone; a window that is already open is only brought forward.
+final class SettingsWindowController {
+    private(set) var window: NSWindow?
+    private let onKeySaved: () -> Void
+
+    init(onKeySaved: @escaping () -> Void) {
+        self.onKeySaved = onKeySaved
+    }
+
+    func show() {
+        let window = self.window ?? makeWindow()
+        if !window.isVisible {
+            let isPresented = Binding<Bool>(
+                get: { [weak window] in window?.isVisible ?? false },
+                set: { [weak window] presented in
+                    if !presented {
+                        window?.orderOut(nil)
+                    }
+                }
+            )
+            window.contentView = NSHostingView(rootView: SettingsView(isPresented: isPresented, onKeySaved: onKeySaved))
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeWindow() -> NSWindow {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 630),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Glossa Settings"
+        window.center()
+        window.isReleasedWhenClosed = false
+        self.window = window
+        return window
     }
 }

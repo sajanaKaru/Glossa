@@ -162,7 +162,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var panel: InlinePopoverPanel!
     var statusItem: NSStatusItem?
     var viewModel = PopoverViewModel()
-    var settingsWindow: NSWindow?
+    private lazy var settingsWindows = SettingsWindowController(onKeySaved: { [weak self] in
+        self?.viewModel.refreshApiKey()
+    })
     var guideWindow: NSWindow?
     var aboutWindow: NSWindow?
     
@@ -251,31 +253,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func openSettings() {
-        if settingsWindow == nil {
-            let settingsView = SettingsView(isPresented: Binding(
-                get: { [weak self] in self?.settingsWindow?.isVisible ?? false },
-                set: { [weak self] isPres in
-                    if !isPres {
-                        self?.settingsWindow?.orderOut(nil)
-                    }
-                }
-            ), onKeySaved: { [weak self] in
-                self?.viewModel.refreshApiKey()
-            })
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 440, height: 630),
-                styleMask: [.titled, .closable],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = "Glossa Settings"
-            window.center()
-            window.contentView = NSHostingView(rootView: settingsView)
-            window.isReleasedWhenClosed = false
-            self.settingsWindow = window
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        settingsWindows.show()
     }
 
     @objc func openAbout() {
@@ -997,6 +975,8 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var loadingPlaceholder: String = "Translating to spoken Sinhala..."
 
     private var requestProvider: AIProvider = AIProvider.current
+    private var requestModel = ""
+    private var activeModel = ""
     private var session: URLSession!
     private var currentTask: URLSessionDataTask?
     private var currentRequestId: UUID = UUID()
@@ -1161,6 +1141,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         }
 
         let model = provider.selectedModel
+        requestModel = model
         let url = provider.chatEndpoint
 
         let requestId = UUID()
@@ -1195,8 +1176,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: 1024, stream: true)
+        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: provider.replyTokenLimit(model: model), stream: true)
 
+        request.timeoutInterval = provider.requestTimeout(model: model, standard: 20.0)
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         let task = session.dataTask(with: request)
@@ -1232,6 +1214,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         }
 
         let model = provider.selectedModel
+        requestModel = model
         let url = provider.chatEndpoint
 
         let requestId = UUID()
@@ -1266,8 +1249,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: 1024, stream: true)
+        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: provider.replyTokenLimit(model: model), stream: true)
 
+        request.timeoutInterval = provider.requestTimeout(model: model, standard: 20.0)
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         let task = session.dataTask(with: request)
@@ -1324,6 +1308,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         }
 
         let model = provider.selectedModel
+        activeModel = model
         let url = provider.chatEndpoint
 
         let requestId = UUID()
@@ -1357,8 +1342,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: 1024, stream: true)
+        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: provider.replyTokenLimit(model: model), stream: true)
 
+        request.timeoutInterval = provider.requestTimeout(model: model, standard: 20.0)
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         let task = session.dataTask(with: request)
@@ -1512,7 +1498,8 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
             provider: provider,
             statusCode: statusCode,
             isQuota: ProviderErrorPresenter.isQuotaError(body: body),
-            isModelUnavailable: ProviderErrorPresenter.isModelUnavailable(statusCode: statusCode, body: body)
+            isModelUnavailable: ProviderErrorPresenter.isModelUnavailable(statusCode: statusCode, body: body),
+            reason: ProviderErrorPresenter.errorCode(body: body)
         )
     }
 
@@ -1521,7 +1508,8 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         return ProviderErrorPresenter.userMessage(
             provider: provider,
             statusCode: nil,
-            isQuota: ProviderErrorPresenter.isQuotaError(code: code, message: message)
+            isQuota: ProviderErrorPresenter.isQuotaError(code: code, message: message),
+            reason: code
         )
     }
 
@@ -1658,14 +1646,14 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         if trimmed.hasPrefix("data: ") {
             let jsonStr = String(trimmed.dropFirst(6))
             guard let jsonData = jsonStr.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+                  let json = ProviderErrorPresenter.jsonObject(jsonData) else {
                 self.hadStreamParseError = true
                 return
             }
 
             // Check for API-level error returned within stream
             if let errorObj = json["error"] as? [String: Any], let msg = errorObj["message"] as? String {
-                self.errorMessage = presentableStreamError(code: errorObj["code"] as? String, message: msg, provider: self.requestProvider)
+                self.errorMessage = presentableStreamError(code: ProviderErrorPresenter.errorCode(in: errorObj), message: msg, provider: self.requestProvider)
                 self.cancelInFlightTask()
                 return
             }
@@ -1700,7 +1688,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
             if let error = error as NSError? {
                 if error.code == NSURLErrorCancelled { return }
-                self.errorMessage = error.localizedDescription
+                self.errorMessage = error.code == NSURLErrorTimedOut
+                    ? ProviderErrorPresenter.timeoutMessage(provider: self.requestProvider, model: self.requestModel)
+                    : error.localizedDescription
                 return
             }
 
@@ -1724,7 +1714,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
             // Validate stream completeness for successful HTTP responses
             if (200...299).contains(responseStatusCode) && errorMessage.isEmpty {
                 if outputText.isEmpty {
-                    self.errorMessage = "Stream completed with empty output."
+                    self.errorMessage = isTruncated
+                        ? ProviderErrorPresenter.lengthLimitMessage
+                        : "Stream completed with empty output."
                 } else if !receivedDone {
                     self.errorMessage = "Stream interrupted before completion."
                 }
@@ -1735,7 +1727,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
 
             if let error = error as NSError? {
                 if error.code == NSURLErrorCancelled { return }
-                failPolish(error.localizedDescription)
+                failPolish(error.code == NSURLErrorTimedOut
+                    ? ProviderErrorPresenter.timeoutMessage(provider: self.activeProvider, model: self.activeModel)
+                    : error.localizedDescription)
                 return
             }
 
@@ -1758,7 +1752,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
             let text = sanitizePolishedText(polishStream.text)
             guard polishStream.isCleanCompletion, !text.isEmpty else {
                 if polishStream.finishReason == "length" {
-                    failPolish("AI reply hit the length limit. Nothing was replaced or copied.")
+                    failPolish(ProviderErrorPresenter.lengthLimitMessage)
                 } else if polishStream.receivedDone && text.isEmpty {
                     failPolish("Stream completed with empty output.")
                 } else {

@@ -31,6 +31,9 @@ struct SecurityPolicyTests {
         writeVerification()
         clearThenSaveKey()
         removalNotices()
+        geminiErrors()
+        geminiModels()
+        sensitiveClipboard()
         connectionCheck()
         groqModels()
         print("\(checks - failures)/\(checks) checks passed")
@@ -337,6 +340,89 @@ struct SecurityPolicyTests {
             expect(notice.isFailure && notice.message.contains(phrase) && notice.message.contains("revoke the key at OpenAI"),
                    "failed removal says '\(phrase)'")
         }
+    }
+
+    // MARK: - Gemini errors and models
+
+    static func geminiErrors() {
+        // Shapes as Gemini's OpenAI-compatible endpoint returns them (messages shortened)
+        func wrapped(_ code: Int, _ status: String, _ message: String) -> Data {
+            Data("[{\"error\": {\"code\": \(code), \"message\": \"\(message)\", \"status\": \"\(status)\"}}]".utf8)
+        }
+        let quota = wrapped(429, "RESOURCE_EXHAUSTED", "You exceeded your current quota, please check your plan.")
+        let busy = wrapped(503, "UNAVAILABLE", "This model is currently experiencing high demand.")
+        let gone = wrapped(404, "NOT_FOUND", "This model is no longer available to new users.")
+
+        expect(ProviderErrorPresenter.errorCode(body: quota) == "RESOURCE_EXHAUSTED", "array error: status is the code")
+        expect(ProviderErrorPresenter.errorCode(body: busy) == "UNAVAILABLE", "array error: busy model")
+        expect(ProviderErrorPresenter.isQuotaError(body: quota), "array error: quota is detected")
+        expect(!ProviderErrorPresenter.isQuotaError(body: busy), "array error: high demand is not quota")
+        expect(ProviderErrorPresenter.isModelUnavailable(statusCode: 404, body: gone), "array error: retired model")
+        expect(ProviderErrorPresenter.errorCode(body: Data("[]".utf8)) == nil, "empty array has no code")
+
+        let message = ProviderErrorPresenter.userMessage(provider: .gemini, statusCode: 429, isQuota: true, reason: "RESOURCE_EXHAUSTED")
+        expect(message.hasPrefix("Gemini API error (429, RESOURCE_EXHAUSTED): You have exceeded your account quota."), "quota message names the code")
+        let streamed = ProviderErrorPresenter.userMessage(provider: .gemini, statusCode: nil, isQuota: false, reason: "UNAVAILABLE")
+        expect(streamed.hasPrefix("Gemini API error (UNAVAILABLE): "), "stream error names the code")
+        let prose = ProviderErrorPresenter.userMessage(provider: .openAI, statusCode: 401, isQuota: false, reason: "key sk-abc is wrong")
+        expect(prose.hasPrefix("OpenAI API error (401): ") && !prose.contains("sk-abc"), "provider prose is never shown")
+
+        func detail(_ status: Int, _ body: Data) -> String? {
+            if case .failed(_, let detail) = ConnectionCheck.evaluate(model: "gemini-3.8-flash", statusCode: status, body: body) { return detail }
+            return nil
+        }
+        expect(detail(429, quota)?.contains("Quota reached for gemini-3.8-flash (RESOURCE_EXHAUSTED)") == true, "Test Connection explains quota")
+        expect(detail(503, busy) == "Provider code: UNAVAILABLE", "Test Connection shows the code")
+
+        var stream = PolishStreamAccumulator()
+        stream.consume(line: "data: " + String(decoding: busy, as: UTF8.self))
+        expect(stream.providerError?.code == "UNAVAILABLE" && !stream.isCleanCompletion, "array error inside a stream is an error")
+    }
+
+    static func geminiModels() {
+        let gemini = AIProvider.gemini
+        expect(gemini.models == ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite"], "current Gemini models")
+        expect(gemini.models.contains(gemini.defaultModel), "Gemini default is offered")
+        for model in ["gemini-3.6-flash", "gemini-3.8-flash"] {
+            let body = gemini.chatBody(model: model, prompt: "x", maxTokens: gemini.replyTokenLimit(model: model), stream: true)
+            expect(body["max_tokens"] as? Int == 4096 && body["reasoning_effort"] as? String == "low", "\(model) leaves room for thinking")
+        }
+        expect(gemini.replyTokenLimit(model: "gemini-3.5-flash-lite") == 1024, "other models keep their limit")
+        expect(AIProvider.groq.replyTokenLimit(model: "openai/gpt-oss-120b") == 1024, "Groq limit unchanged")
+        expect(gemini.requestTimeout(model: "gemini-3.8-flash", standard: 20) == 60, "slow model gets more time")
+        expect(gemini.requestTimeout(model: "gemini-3.6-flash", standard: 20) == 20, "others keep the timeout")
+        expect(ProviderErrorPresenter.timeoutMessage(provider: .gemini, model: "gemini-3.8-flash").contains("gemini-3.8-flash did not answer in time"), "timeout names the model")
+    }
+
+    // MARK: - Password manager entries (SEC-62)
+
+    static func sensitiveClipboard() {
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.glossa.tests.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        func put(_ text: String, marker: NSPasteboard.PasteboardType?) -> [NSPasteboardItem] {
+            pasteboard.clearContents()
+            let item = NSPasteboardItem()
+            item.setString(text, forType: .string)
+            if let marker { item.setString("", forType: marker) }
+            pasteboard.writeObjects([item])
+            return ClipboardGuard.snapshot(of: pasteboard)
+        }
+        for marker in [ClipboardGuard.concealedType, ClipboardGuard.transientType] {
+            let previous = put("made-up-Passw0rd!", marker: marker)
+            let count = ClipboardGuard.writeProtected("Polished sentence.", to: pasteboard)
+            ClipboardGuard.restore(previous, to: pasteboard, ifChangeCountIs: count)
+            expect(pasteboard.string(forType: .string) == nil, "\(marker.rawValue) entry is not written back; clipboard is emptied")
+        }
+        let plain = put("meeting notes", marker: nil)
+        ClipboardGuard.writeProtected("Polished sentence.", to: pasteboard)
+        ClipboardGuard.restore(plain, to: pasteboard)
+        expect(pasteboard.string(forType: .string) == "meeting notes", "an ordinary entry is restored")
+
+        ClipboardGuard.writeProtected("Kept result.", to: pasteboard)
+        let own = ClipboardGuard.snapshot(of: pasteboard)
+        ClipboardGuard.writeProtected("Next result.", to: pasteboard)
+        ClipboardGuard.restore(own, to: pasteboard)
+        expect(pasteboard.string(forType: .string) == "Kept result.", "Glossa's own kept result is restored")
     }
 
     // MARK: - Groq models and Test Connection

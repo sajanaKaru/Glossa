@@ -20,6 +20,12 @@
 - **Groq works again**: Groq shut down both models Glossa used. They are replaced by `openai/gpt-oss-120b` (default) and `openai/gpt-oss-20b`; a saved old selection moves to the default.
 - **Test Connection checks the model**: it now sends a very small request to the selected model, so an unavailable model is reported. Changing the model requires a new test before saving.
 
+- **Gemini models**: retired models are removed from the picker. It now offers `gemini-3.5-flash-lite` (default), `gemini-3.6-flash`, `gemini-3.8-flash` and `gemini-3.1-flash-lite`; a saved retired selection moves to the default.
+- **`gemini-3.8-flash`**: gets more time and room to answer. If it still times out or hits the length limit, Glossa says so and suggests another choice. It can be slow.
+- **Gemini errors**: the provider's error code (such as `RESOURCE_EXHAUSTED`) is shown and logged, and quota errors are explained.
+- **Password managers**: when the clipboard held a concealed or temporary entry, Glossa no longer writes it back after copying or pasting, so it cannot outlive the manager's auto-clear. The clipboard is left empty.
+- **Settings**: reopening the window no longer shows messages from the last time.
+
 ### Expected after upgrading
 - The first time Glossa uses a stored key, macOS may ask: "Glossa wants to access key com.glossa.macos.apikey" and request your login password. The new build has a different ad-hoc signature, so this happens once per upgrade (for each saved key) and is not a fault. Choose **Always Allow**.
 
