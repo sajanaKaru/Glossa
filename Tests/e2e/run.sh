@@ -29,7 +29,7 @@ swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}
 "${OUT}/glossa-qa-capture" 2>>"${OUT}/app.log"
 # Shortcut capture: copies that cannot be trusted must never reach the provider; accepted ones must, once each
 if grep -q '^HIT echo/cap-none' "${OUT}/server-18765.log"; then echo "FAIL: an untrusted copy was sent to the provider"; exit 1; fi
-for tag in cap-ok-translate cap-ok-polish cap-ok-repeat1 cap-ok-repeat2 cap-ok-repeat3; do
+for tag in cap-ok-translate cap-ok-polish cap-ok-repeat1 cap-ok-repeat2 cap-ok-repeat3 cap-ok-after-finish; do
     n=$(grep -c "^HIT echo/${tag} " "${OUT}/server-18765.log" || true)
     if [ "${n}" != "1" ]; then echo "FAIL: ${tag} reached the provider ${n} times, expected 1"; exit 1; fi
 done

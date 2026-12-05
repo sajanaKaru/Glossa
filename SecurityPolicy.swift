@@ -149,12 +149,17 @@ struct CopyAttempt: Equatable {
     var isSameFocusedElement = true
     var rangeBefore: NSRange?
     var rangeAfter: NSRange?
+    /// The app, field and selection at the moment the clipboard first changed; nil when not observed.
+    /// Without it, a field that held focus only during the copy would go unnoticed.
+    var atCopy: TargetState?
     /// Length of the selection that a text input reported before copying; nil when the app's range cannot be trusted.
     var expectedLength: Int?
 }
 
 enum CopyUncertainty: String, CaseIterable {
     case stale, appChanged, focusChanged, selectionChanged, clipboardChangedAgain, sensitiveClipboard, lengthMismatch
+    /// No focused field could be read, so the copy cannot be tied to the app and field the user was in.
+    case focusUnavailable
 
     var userMessage: String {
         switch self {
@@ -165,14 +170,17 @@ enum CopyUncertainty: String, CaseIterable {
         case .clipboardChangedAgain: return "The clipboard changed again while copying, so the copied text can't be trusted. Nothing was sent. Try again."
         case .sensitiveClipboard: return "The clipboard holds a protected item (such as a password), so Glossa did not read it. Nothing was sent."
         case .lengthMismatch: return "The copied text doesn't match the selection. Nothing was sent. Select the text and try again."
+        case .focusUnavailable: return "Glossa couldn't tell which field is focused, so it did not copy your selection. Nothing was sent. Type or paste the text instead."
         }
     }
 }
 
 enum CopyVerdict: Equatable {
     case accept(String)
-    /// Nothing was copied, or what was copied has no text.
+    /// The clipboard changed, but what was copied has no text.
     case noSelection
+    /// The clipboard never changed in the wait. Either nothing was selected or the app has not copied yet.
+    case noChange
     /// Something looked wrong. No provider request may follow.
     case uncertain(CopyUncertainty)
 }
@@ -184,12 +192,16 @@ enum CopyPolicy {
     static let freshnessLimitMs = 200
 
     static func evaluate(_ attempt: CopyAttempt) -> CopyVerdict {
-        guard let changedAfter = attempt.clipboardChangedAfterMs else { return .noSelection }
+        guard let changedAfter = attempt.clipboardChangedAfterMs else { return .noChange }
         if attempt.hasSensitiveMarker { return .uncertain(.sensitiveClipboard) }
         if changedAfter > freshnessLimitMs { return .uncertain(.stale) }
-        guard let pid = attempt.pidBefore, attempt.pidAfter == pid else { return .uncertain(.appChanged) }
-        if !attempt.isSameFocusedElement { return .uncertain(.focusChanged) }
-        if attempt.rangeBefore != attempt.rangeAfter { return .uncertain(.selectionChanged) }
+        guard let pid = attempt.pidBefore, attempt.pidAfter == pid, attempt.atCopy.map({ $0.frontmostPID == pid }) ?? true else {
+            return .uncertain(.appChanged)
+        }
+        if !attempt.isSameFocusedElement || attempt.atCopy?.isSameFocusedElement == false { return .uncertain(.focusChanged) }
+        if attempt.rangeBefore != attempt.rangeAfter || attempt.atCopy.map({ $0.selectedRange != attempt.rangeBefore }) ?? false {
+            return .uncertain(.selectionChanged)
+        }
         if attempt.changeCountNow != attempt.changeCountAtCopy { return .uncertain(.clipboardChangedAgain) }
         guard let raw = attempt.copiedText else { return .noSelection }
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -205,6 +217,8 @@ enum CopyPolicy {
 enum CopyCaptureResult: Equatable {
     case text(String)
     case noSelection
+    /// The clipboard did not change within the wait. A slow app can still write to it afterwards.
+    case noChange
     case uncertain(CopyUncertainty)
 }
 
@@ -213,71 +227,144 @@ protocol CopyEnvironment {
     var pasteboard: NSPasteboard { get }
     /// Selected length reported by a text input whose range can be trusted; nil otherwise.
     var reliableSelectionLength: Int? { get }
-    /// Front app, focused field (relative to the one when the capture began) and selection right now.
+    /// The app in front when the shortcut was pressed.
+    var originalPID: pid_t? { get }
+    /// False when no focused field could be read when the shortcut was pressed.
+    var hasOriginalFocus: Bool { get }
+    /// Front app, focused field and selection right now. `isSameFocusedElement` is false unless the
+    /// field is provably the one from the start, and a field that cannot be read is never "the same".
     func target() -> TargetState
     func postCopy() -> Bool
-    func pause(milliseconds: Int)
+    /// Runs `work` later without blocking the main run loop, so Esc and a second shortcut are handled in between.
+    func schedule(afterMilliseconds: Int, _ work: @escaping () -> Void)
     func elapsedMilliseconds() -> Int
 }
 
-enum SyntheticCopyCapture {
+/// One simulated Cmd+C, run as short steps on the main run loop. `cancel()` ends it at once: no
+/// completion is called, so no provider request can follow. Cancelling cannot undo a request that was
+/// already sent. Everything that reaches the provider happens after `completion`.
+final class CopySession {
     static let pollStepMs = 10
     static let pollSteps = 15
     static let settleMs = 30
 
-    /// Simulates Cmd+C, checks the result with `CopyPolicy` and puts the previous clipboard back,
-    /// but only when the copy is accepted and nothing has written to the clipboard since.
-    /// In every other case the clipboard is left alone, so a later writer is never overwritten.
-    static func capture(_ env: CopyEnvironment) -> CopyCaptureResult {
+    private let env: CopyEnvironment
+    private var completion: ((CopyCaptureResult) -> Void)?
+    private(set) var isActive = false
+    private var previous: [NSPasteboardItem] = []
+    private var startCount = 0
+    private var countAtCopy: Int?
+    private var before: TargetState?
+    private var atCopy: TargetState?
+    private var changedAfter: Int?
+    private var startedAt = 0
+    private var expectedLength: Int?
+
+    init(_ env: CopyEnvironment) { self.env = env }
+
+    /// Calls `completion` once with the result, unless `cancel()` comes first. A refusal to start
+    /// (no field, another app) is also delivered through `completion`, before any Cmd+C is sent.
+    func start(completion: @escaping (CopyCaptureResult) -> Void) {
+        guard !isActive, self.completion == nil else { return }
+        self.completion = completion
+        isActive = true
+        guard env.hasOriginalFocus else { return finish(.uncertain(.focusUnavailable)) }
+        let now = env.target()
+        guard let original = env.originalPID, now.frontmostPID == original else { return finish(.uncertain(.appChanged)) }
+        guard now.isSameFocusedElement else { return finish(.uncertain(.focusChanged)) }
+
         let pasteboard = env.pasteboard
-        let previous = ClipboardGuard.snapshot(of: pasteboard)
-        let startCount = pasteboard.changeCount
-        let before = env.target()
-        let expectedLength = env.reliableSelectionLength.flatMap { $0 > 0 ? $0 : nil }
-        let startedAt = env.elapsedMilliseconds()
+        previous = ClipboardGuard.snapshot(of: pasteboard)
+        startCount = pasteboard.changeCount
+        before = now
+        expectedLength = env.reliableSelectionLength.flatMap { $0 > 0 ? $0 : nil }
+        startedAt = env.elapsedMilliseconds()
+        guard env.postCopy() else { return finish(.noChange) }
+        poll(step: 0)
+    }
 
-        guard env.postCopy() else { return .noSelection }
+    /// Stops without a result. If the copy had already landed and nothing else wrote since, the
+    /// previous clipboard is put back; a copy that lands later is left alone.
+    func cancel() {
+        guard isActive else { return }
+        isActive = false
+        completion = nil
+        if let countAtCopy {
+            ClipboardGuard.restore(previous, to: env.pasteboard, ifChangeCountIs: countAtCopy)
+        }
+    }
 
-        var changedAfter: Int?
-        var countAtCopy = startCount
-        for _ in 0..<pollSteps {
-            env.pause(milliseconds: pollStepMs)
+    private func poll(step: Int) {
+        env.schedule(afterMilliseconds: Self.pollStepMs) { [self] in
+            guard isActive else { return }
+            let pasteboard = env.pasteboard
             if pasteboard.changeCount != startCount {
                 changedAfter = env.elapsedMilliseconds() - startedAt
                 countAtCopy = pasteboard.changeCount
-                break
+                atCopy = env.target()
+                env.schedule(afterMilliseconds: Self.settleMs) { [self] in
+                    guard isActive else { return }
+                    evaluate()
+                }
+            } else if step + 1 < Self.pollSteps {
+                poll(step: step + 1)
+            } else {
+                finish(.noChange)
             }
         }
-        guard changedAfter != nil else { return .noSelection }
+    }
 
-        env.pause(milliseconds: settleMs)
+    private func evaluate() {
+        let pasteboard = env.pasteboard
         let sensitive = ClipboardGuard.containsSensitiveMarker(pasteboard)
         let text = sensitive ? nil : pasteboard.string(forType: .string)
         let after = env.target()
-
         let verdict = CopyPolicy.evaluate(CopyAttempt(
             clipboardChangedAfterMs: changedAfter,
-            changeCountAtCopy: countAtCopy,
+            changeCountAtCopy: countAtCopy ?? startCount,
             changeCountNow: pasteboard.changeCount,
             hasSensitiveMarker: sensitive,
             copiedText: text,
-            pidBefore: before.frontmostPID,
+            pidBefore: before?.frontmostPID,
             pidAfter: after.frontmostPID,
             isSameFocusedElement: after.isSameFocusedElement,
-            rangeBefore: before.selectedRange,
+            rangeBefore: before?.selectedRange,
             rangeAfter: after.selectedRange,
+            atCopy: atCopy,
             expectedLength: expectedLength
         ))
         switch verdict {
         case .accept(let selected):
-            ClipboardGuard.restore(previous, to: pasteboard, ifChangeCountIs: countAtCopy)
-            return .text(selected)
-        case .noSelection:
-            return .noSelection
-        case .uncertain(let reason):
-            return .uncertain(reason)
+            // The previous clipboard comes back only when nothing has written to it since the copy
+            ClipboardGuard.restore(previous, to: pasteboard, ifChangeCountIs: countAtCopy ?? startCount)
+            finish(.text(selected))
+        case .noSelection: finish(.noSelection)
+        case .noChange: finish(.noChange)
+        case .uncertain(let reason): finish(.uncertain(reason))
         }
     }
+
+    private func finish(_ result: CopyCaptureResult) {
+        guard isActive, let completion else { return }
+        isActive = false
+        self.completion = nil
+        completion(result)
+    }
+}
+
+/// Text shown around a shortcut capture. None of it claims who wrote the clipboard.
+enum CaptureNotice {
+    static func source(appName: String) -> String { "Copied with ⌘C from \(appName) · source not verified" }
+
+    /// The line under the pill. It follows the request: "Sent" only after the request was really started.
+    static func requestLine(source: String, sentTo provider: String?, failed: Bool) -> String {
+        if let provider {
+            return "\(source) · Sent to \(provider) · Esc stops waiting but can't recall text already sent"
+        }
+        return failed ? "\(source) · Not sent" : "\(source) · Not sent yet"
+    }
+
+    static let noChange = "Nothing was copied, so nothing was sent. If you had text selected, the app may be slow: a late copy can still land on your clipboard. Select it again and retry, or type below."
 }
 
 // MARK: - Clipboard handling

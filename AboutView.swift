@@ -9,7 +9,7 @@ struct AboutView: View {
     }
 
     private var appBuild: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "10"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "11"
     }
 
     private var appIconImage: NSImage {

@@ -30,7 +30,9 @@ if private:
 enum QAConfig {
     static var endpoint: URL? = ProcessInfo.processInfo.environment["QA_ENDPOINT"].flatMap(URL.init(string:))
     static let board = ''' + ('NSPasteboard(name: NSPasteboard.Name("com.glossa.qa.board"))' if private else 'NSPasteboard.general') + '''
+    static var noKey = false
     static func key(_ p: AIProvider) -> String? {
+        if noKey { return nil }
         if let f = ProcessInfo.processInfo.environment["QA_KEY_FILE_" + p.keychainAccount],
            let v = try? String(contentsOfFile: f, encoding: .utf8) { return v.trimmingCharacters(in: .whitespacesAndNewlines) }
         return "qa-fake-key-not-real"

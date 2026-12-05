@@ -46,6 +46,8 @@ struct SecurityPolicyTests {
         providerStreamShapes()
         copyVerdicts()
         copyCapture()
+        copyTimeline()
+        captureNotices()
         declaredMarkers()
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
@@ -557,7 +559,7 @@ struct SecurityPolicyTests {
         expect(SyntheticCopyPolicy.reliableLength(role: nil, rangeLength: 11) == nil, "unknown role gives no length")
         expect(verdict { $0.copiedText = "  \n" } == .noSelection, "whitespace only is no selection")
         expect(verdict { $0.copiedText = nil } == .noSelection, "a copy with no text (an image) is no selection")
-        expect(verdict { $0.clipboardChangedAfterMs = nil } == .noSelection, "no clipboard change: the old clipboard is never used as the selection")
+        expect(verdict { $0.clipboardChangedAfterMs = nil } == .noChange, "no clipboard change: the old clipboard is never used as the selection")
         expect(verdict { $0.clipboardChangedAfterMs = 200 } == .accept("Hello world"), "the freshness limit itself is allowed")
         expect(verdict { $0.clipboardChangedAfterMs = 201 } == .uncertain(.stale), "a late clipboard change is stale")
         expect(verdict { $0.pidAfter = 5220 } == .uncertain(.appChanged), "another app took focus while copying")
@@ -584,20 +586,34 @@ struct SecurityPolicyTests {
     final class FakeCopyEnvironment: CopyEnvironment {
         let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.glossa.tests.copy.\(UUID().uuidString)"))
         var reliableSelectionLength: Int?
+        var originalPID: pid_t? = 4101
+        var hasOriginalFocus = true
         var state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: nil)
         var clock = 0
         var posted = 0
         var copyAt: Int?               // when the app writes the selection; nil: the app copies nothing
         var copy: () -> Void = {}
         var events: [Int: () -> Void] = [:]   // clock (ms) -> something else happens
+        private var queue: [(at: Int, order: Int, work: () -> Void)] = []
+        private var counter = 0
         func target() -> TargetState { state }
         func postCopy() -> Bool { posted += 1; return true }
-        func pause(milliseconds: Int) {
-            clock += milliseconds
-            if let copyAt, clock >= copyAt, posted > 0 { copy(); self.copyAt = nil }
-            for (at, action) in events.sorted(by: { $0.key < $1.key }) where clock >= at { action(); events[at] = nil }
+        func schedule(afterMilliseconds: Int, _ work: @escaping () -> Void) {
+            counter += 1
+            queue.append((clock + afterMilliseconds, counter, work))
         }
         func elapsedMilliseconds() -> Int { clock }
+        /// Runs the next scheduled step on a virtual clock. The app's copy and other events happen first when due.
+        func runNext() -> Bool {
+            guard let next = queue.min(by: { ($0.at, $0.order) < ($1.at, $1.order) }) else { return false }
+            queue.removeAll { $0.order == next.order }
+            clock = next.at
+            if let copyAt, clock >= copyAt, posted > 0 { copy(); self.copyAt = nil }
+            for (at, action) in events.sorted(by: { $0.key < $1.key }) where clock >= at { action(); events[at] = nil }
+            next.work()
+            return true
+        }
+        func runUntilIdle() { while runNext() {} }
         func put(_ text: String, extra: [(NSPasteboard.PasteboardType, Data)] = []) {
             pasteboard.clearContents()
             let item = NSPasteboardItem()
@@ -609,6 +625,15 @@ struct SecurityPolicyTests {
         deinit { pasteboard.releaseGlobally() }
     }
 
+    /// Runs a whole capture on the virtual clock. nil means no result was delivered (cancelled).
+    static func driveCapture(_ env: FakeCopyEnvironment, session: CopySession? = nil) -> CopyCaptureResult? {
+        var result: CopyCaptureResult?
+        let session = session ?? CopySession(env)
+        session.start { result = $0 }
+        env.runUntilIdle()
+        return result
+    }
+
     static func copyCapture() {
         let rtf = NSPasteboard.PasteboardType.rtf, png = NSPasteboard.PasteboardType.png
         let rtfData = Data("{\\rtf1 made-up}".utf8), pngData = Data([0x89, 0x50, 0x4E, 0x47])
@@ -617,7 +642,7 @@ struct SecurityPolicyTests {
         let env = FakeCopyEnvironment()
         env.put("Invoice #2041", extra: [(rtf, rtfData), (png, pngData)])
         env.appCopies("  Can you review the PR today?  \n")
-        expect(SyntheticCopyCapture.capture(env) == .text("Can you review the PR today?"), "selection captured and trimmed")
+        expect(driveCapture(env) == .text("Can you review the PR today?"), "selection captured and trimmed")
         expect(env.pasteboard.string(forType: .string) == "Invoice #2041", "previous text restored")
         expect(env.pasteboard.data(forType: rtf) == rtfData, "rich text preserved")
         expect(env.pasteboard.data(forType: png) == pngData, "image data preserved")
@@ -627,7 +652,7 @@ struct SecurityPolicyTests {
         let stale = FakeCopyEnvironment()
         stale.put("secret from earlier: hunter2")
         let before = stale.pasteboard.changeCount
-        expect(SyntheticCopyCapture.capture(stale) == .noSelection, "no change means no selection")
+        expect(driveCapture(stale) == .noChange, "no change is reported as no change, never as a selection")
         expect(stale.pasteboard.changeCount == before && stale.pasteboard.string(forType: .string) == "secret from earlier: hunter2", "clipboard untouched")
         expect(stale.clock <= 150, "the wait for a copy is bounded")
 
@@ -635,11 +660,11 @@ struct SecurityPolicyTests {
         let repeated = FakeCopyEnvironment()
         repeated.put("old")
         repeated.appCopies("Same sentence.")
-        expect(SyntheticCopyCapture.capture(repeated) == .text("Same sentence."), "first selection")
+        expect(driveCapture(repeated) == .text("Same sentence."), "first selection")
         repeated.clock = 0; repeated.appCopies("Same sentence.")
-        expect(SyntheticCopyCapture.capture(repeated) == .text("Same sentence."), "the same selection again")
+        expect(driveCapture(repeated) == .text("Same sentence."), "the same selection again")
         repeated.clock = 0; repeated.appCopies("A different sentence.")
-        expect(SyntheticCopyCapture.capture(repeated) == .text("A different sentence."), "a new selection replaces the old one")
+        expect(driveCapture(repeated) == .text("A different sentence."), "a new selection replaces the old one")
         expect(repeated.pasteboard.string(forType: .string) == "old", "clipboard restored after each capture")
 
         // Concurrent writer after the copy: nothing is sent and their write is not overwritten
@@ -647,7 +672,7 @@ struct SecurityPolicyTests {
         race.put("before")
         race.appCopies("Selected text")
         race.events[40] = { race.put("someone else copied this") }
-        expect(SyntheticCopyCapture.capture(race) == .uncertain(.clipboardChangedAgain), "a second writer is detected")
+        expect(driveCapture(race) == .uncertain(.clipboardChangedAgain), "a second writer is detected")
         expect(race.pasteboard.string(forType: .string) == "someone else copied this", "the second writer's clipboard is kept")
 
         // A password manager writes while Glossa waits
@@ -661,41 +686,41 @@ struct SecurityPolicyTests {
             item.setString("", forType: ClipboardGuard.concealedType)
             manager.pasteboard.writeObjects([item])
         }
-        expect(SyntheticCopyCapture.capture(manager) == .uncertain(.sensitiveClipboard), "a concealed entry is not used")
+        expect(driveCapture(manager) == .uncertain(.sensitiveClipboard), "a concealed entry is not used")
         expect(manager.pasteboard.string(forType: .string) == "made-up-Passw0rd!", "the manager's entry is left for it to clear")
 
         // Focus, app and selection changes between the key press and the copy result
         let moved = FakeCopyEnvironment()
         moved.put("before"); moved.appCopies("Selected text")
         moved.events[10] = { moved.state = TargetState(frontmostPID: 5220, isSameFocusedElement: true, selectedText: nil, selectedRange: nil) }
-        expect(SyntheticCopyCapture.capture(moved) == .uncertain(.appChanged), "another app in front")
+        expect(driveCapture(moved) == .uncertain(.appChanged), "another app in front")
         expect(moved.pasteboard.string(forType: .string) == "Selected text", "unclear whose copy it was: clipboard not overwritten")
 
         let refocused = FakeCopyEnvironment()
         refocused.put("before"); refocused.appCopies("Selected text")
         refocused.events[10] = { refocused.state = TargetState(frontmostPID: 4101, isSameFocusedElement: false, selectedText: nil, selectedRange: nil) }
-        expect(SyntheticCopyCapture.capture(refocused) == .uncertain(.focusChanged), "another field in focus")
+        expect(driveCapture(refocused) == .uncertain(.focusChanged), "another field in focus")
 
         let reselected = FakeCopyEnvironment()
         reselected.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 0, length: 13))
         reselected.reliableSelectionLength = 13
         reselected.put("before"); reselected.appCopies("Selected text")
         reselected.events[10] = { reselected.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 4, length: 9)) }
-        expect(SyntheticCopyCapture.capture(reselected) == .uncertain(.selectionChanged), "selection moved")
+        expect(driveCapture(reselected) == .uncertain(.selectionChanged), "selection moved")
 
         let mismatch = FakeCopyEnvironment()
         mismatch.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 0, length: 30))
         mismatch.reliableSelectionLength = 30
         mismatch.put("before"); mismatch.appCopies("Selected text")
-        expect(SyntheticCopyCapture.capture(mismatch) == .uncertain(.lengthMismatch), "copied text shorter than the selected range")
+        expect(driveCapture(mismatch) == .uncertain(.lengthMismatch), "copied text shorter than the selected range")
 
         // A copy that arrives too late is not trusted
         let late = FakeCopyEnvironment()
         late.put("before"); late.appCopies("Selected text", at: 140)
-        expect(SyntheticCopyCapture.capture(late) == .text("Selected text"), "a copy inside the wait is accepted")
+        expect(driveCapture(late) == .text("Selected text"), "a copy inside the wait is accepted")
         let tooLate = FakeCopyEnvironment()
         tooLate.put("before"); tooLate.appCopies("Selected text", at: 400)
-        expect(SyntheticCopyCapture.capture(tooLate) == .noSelection, "a copy after the wait is not picked up")
+        expect(driveCapture(tooLate) == .noChange, "a copy after the wait is not picked up")
         expect(tooLate.clock <= 150, "and the wait stays bounded")
 
         // Empty, image-only and secure-looking results
@@ -703,14 +728,104 @@ struct SecurityPolicyTests {
         image.put("before")
         image.copyAt = 20
         image.copy = { image.put("", extra: [(png, pngData)]); }
-        expect(SyntheticCopyCapture.capture(image) == .noSelection, "an image only is no selection")
+        expect(driveCapture(image) == .noSelection, "an image only is no selection")
 
         // Previous clipboard holds a password: copy works, the password is not written back
         let secret = FakeCopyEnvironment()
         secret.put("made-up-Passw0rd!", extra: [(ClipboardGuard.transientType, Data("1".utf8))])
         secret.appCopies("Selected text")
-        expect(SyntheticCopyCapture.capture(secret) == .text("Selected text"), "selection captured")
+        expect(driveCapture(secret) == .text("Selected text"), "selection captured")
         expect(secret.pasteboard.string(forType: .string) == nil, "a transient password is not restored")
+    }
+
+    // MARK: - Focus timeline and cancellation
+
+    static func copyTimeline() {
+        func moved(_ pid: pid_t = 4101, sameField: Bool = true) -> TargetState {
+            TargetState(frontmostPID: pid, isSameFocusedElement: sameField, selectedText: nil, selectedRange: nil)
+        }
+
+        // Another field holds focus while the app copies, then the original field gets focus back before the check
+        let swap = FakeCopyEnvironment()
+        swap.put("before"); swap.appCopies("Text from the OTHER field")
+        swap.events[15] = { swap.state = moved(sameField: false) }
+        swap.events[40] = { swap.state = moved() }
+        expect(driveCapture(swap) == .uncertain(.focusChanged), "focus on another field at copy time is rejected even if it comes back")
+
+        let appSwap = FakeCopyEnvironment()
+        appSwap.put("before"); appSwap.appCopies("Text from another app")
+        appSwap.events[15] = { appSwap.state = moved(5220) }
+        appSwap.events[40] = { appSwap.state = moved() }
+        expect(driveCapture(appSwap) == .uncertain(.appChanged), "another app in front at copy time is rejected even if it comes back")
+
+        let reselect = FakeCopyEnvironment()
+        reselect.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 0, length: 13))
+        reselect.put("before"); reselect.appCopies("Selected text")
+        reselect.events[15] = { reselect.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 2, length: 3)) }
+        reselect.events[40] = { reselect.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 0, length: 13)) }
+        expect(driveCapture(reselect) == .uncertain(.selectionChanged), "a different selection at copy time is rejected even if it comes back")
+
+        // The focus was already wrong when the key press would be sent: no Cmd+C at all
+        let wrongField = FakeCopyEnvironment()
+        wrongField.put("before"); wrongField.appCopies("x"); wrongField.state = moved(sameField: false)
+        expect(driveCapture(wrongField) == .uncertain(.focusChanged) && wrongField.posted == 0, "wrong field before the copy: nothing is copied")
+        let wrongApp = FakeCopyEnvironment()
+        wrongApp.put("before"); wrongApp.appCopies("x"); wrongApp.state = moved(5220)
+        expect(driveCapture(wrongApp) == .uncertain(.appChanged) && wrongApp.posted == 0, "another app before the copy: nothing is copied")
+        let noFocus = FakeCopyEnvironment()
+        noFocus.put("before"); noFocus.appCopies("x"); noFocus.hasOriginalFocus = false
+        expect(driveCapture(noFocus) == .uncertain(.focusUnavailable) && noFocus.posted == 0, "no readable focus: fail closed, nothing is copied")
+        expect(noFocus.pasteboard.string(forType: .string) == "before", "and the clipboard is untouched")
+
+        // Cancelling while waiting for the copy: no result, so nothing can be sent; a late copy is left alone
+        let polling = FakeCopyEnvironment()
+        polling.put("before"); polling.appCopies("Selected text", at: 60)
+        let pollingSession = CopySession(polling)
+        polling.events[15] = { pollingSession.cancel() }
+        expect(driveCapture(polling, session: pollingSession) == nil, "cancel during polling delivers no result")
+        expect(!pollingSession.isActive, "and ends the session")
+        polling.copy() // the slow app finally writes
+        polling.runUntilIdle()
+        expect(polling.pasteboard.string(forType: .string) == "Selected text", "a copy that lands after the cancel is not overwritten")
+
+        // Cancelling during the settle wait: the copy had landed and nothing else wrote, so the clipboard is put back
+        let settling = FakeCopyEnvironment()
+        settling.put("before"); settling.appCopies("Selected text", at: 20)
+        let settlingSession = CopySession(settling)
+        settling.events[35] = { settlingSession.cancel() }
+        expect(driveCapture(settling, session: settlingSession) == nil, "cancel during settling delivers no result")
+        expect(settling.pasteboard.string(forType: .string) == "before", "the previous clipboard is restored")
+
+        // Cancelling after another writer took the clipboard: their write stays
+        let writer = FakeCopyEnvironment()
+        writer.put("before"); writer.appCopies("Selected text", at: 20)
+        let writerSession = CopySession(writer)
+        writer.events[32] = { writer.put("someone else") }
+        writer.events[38] = { writerSession.cancel() }
+        expect(driveCapture(writer, session: writerSession) == nil && writer.pasteboard.string(forType: .string) == "someone else",
+               "cancel never overwrites another writer")
+
+        // Cancel before the end of an uncancelled run changes nothing; cancel after the result is a no-op
+        let done = FakeCopyEnvironment()
+        done.put("before"); done.appCopies("Selected text")
+        let doneSession = CopySession(done)
+        expect(driveCapture(done, session: doneSession) == .text("Selected text"), "an uncancelled session finishes")
+        doneSession.cancel()
+        expect(done.pasteboard.string(forType: .string) == "before", "cancel after the result does not touch the clipboard")
+    }
+
+    // MARK: - Banner and notices
+
+    static func captureNotices() {
+        let source = CaptureNotice.source(appName: "Notes")
+        let sent = CaptureNotice.requestLine(source: source, sentTo: "Gemini", failed: false)
+        expect(sent.contains("Sent to Gemini") && sent.contains("can't recall"), "banner says sent only with a provider")
+        let notSent = CaptureNotice.requestLine(source: source, sentTo: nil, failed: true)
+        expect(notSent.hasSuffix("Not sent") && !notSent.contains("Sent to"), "a failed start says not sent")
+        expect(CaptureNotice.requestLine(source: source, sentTo: nil, failed: false).contains("Not sent yet"), "before the request it says not sent yet")
+        expect(source.contains("source not verified") && !source.lowercased().contains("verified by"), "source line makes no provenance claim")
+        expect(CaptureNotice.noChange.contains("late copy") && CaptureNotice.noChange.contains("nothing was sent"), "no-change notice warns about late clipboard writes")
+        expect(CopyUncertainty.focusUnavailable.userMessage.contains("Nothing was sent"), "unavailable focus says nothing was sent")
     }
 
     // MARK: - Markers declared without data (SEC-62)
