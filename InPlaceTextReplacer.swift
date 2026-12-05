@@ -8,6 +8,8 @@ enum InPlaceReplacementOutcome: Equatable {
     case uneditableTarget
     /// Frontmost app, focused element or selection changed since the shortcut was pressed.
     case targetChanged
+    /// A write was attempted but the text could not be seen to change.
+    case unconfirmed
     case failed
 }
 
@@ -23,28 +25,33 @@ struct ReplacementTarget {
 /// Two-Tier In-Place Text Replacement Engine for macOS with Strict Editability Detection
 final class InPlaceTextReplacer {
     /// Commits replacement text into the active target application.
-    /// - Tier 1: Direct Accessibility attribute write (`kAXSelectedTextAttribute`) for zero-clipboard mutation.
-    /// - Tier 2: Synthetic `Cmd + V` paste; the previous clipboard is restored afterwards.
-    /// The frontmost app, focused element and selection are re-verified immediately before each write.
-    /// On any other outcome than `.success` the result is left on the clipboard.
-    @discardableResult
+    /// - Tier 1: Direct Accessibility attribute write (`kAXSelectedTextAttribute`).
+    /// - Tier 2: Synthetic `Cmd + V` paste, if Tier 1 fails or is silently ignored.
+    /// The target is re-verified before each write, and success is reported only after the text
+    /// is read back changed. On any other outcome the result is left on the clipboard.
+    /// Call on the main thread; `completion` is called on the main thread.
     static func replaceSelectedText(
         with text: String,
-        target: ReplacementTarget?
-    ) -> InPlaceReplacementOutcome {
+        target: ReplacementTarget?,
+        completion: @escaping (InPlaceReplacementOutcome) -> Void
+    ) {
         let text = ReplacementGate.removingControlCharacters(text)
-        guard !text.isEmpty else { return .failed }
+        guard !text.isEmpty else { return completion(.failed) }
 
-        func keepOnClipboard(_ outcome: InPlaceReplacementOutcome) -> InPlaceReplacementOutcome {
-            ClipboardGuard.writeProtected(text, to: .general)
-            return outcome
-        }
-
-        guard let target else { return keepOnClipboard(.targetChanged) }
+        guard let target else { return completion(keepOnClipboard(text, .targetChanged)) }
 
         // Read-only target (e.g. Preview PDF, static text, uneditable document)
-        guard isElementEditable(target.textElement) else { return keepOnClipboard(.uneditableTarget) }
-        guard isTargetUnchanged(target) else { return keepOnClipboard(.targetChanged) }
+        guard isElementEditable(target.textElement) else {
+            return completion(keepOnClipboard(text, .uneditableTarget))
+        }
+        guard isTargetUnchanged(target) else {
+            return completion(keepOnClipboard(text, .targetChanged))
+        }
+
+        // Nothing to change
+        guard text != target.snapshot.text else { return completion(.success) }
+
+        let before = content(of: target.textElement)
 
         // Tier 1: Direct Accessibility Attribute Write
         let writeResult = AXUIElementSetAttributeValue(
@@ -52,20 +59,88 @@ final class InPlaceTextReplacer {
             kAXSelectedTextAttribute as CFString,
             text as CFTypeRef
         )
-        if writeResult == .success {
-            // Tactile physical confirmation for zero-clipboard write
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-            return .success
+        guard writeResult == .success else {
+            return pasteReplacement(text, target: target, completion: completion)
         }
 
-        // Tier 2: Synthetic Cmd+V Paste Fallback
-        guard isTargetUnchanged(target) else { return keepOnClipboard(.targetChanged) }
-        if pasteViaSyntheticCommandV(text) {
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-            return .success
+        awaitEffect(of: text, on: target.textElement, before: before, timeout: 0.6) { effect in
+            switch effect {
+            case .applied:
+                confirmSuccess(completion)
+            case .unchanged:
+                NSLog("[Glossa] Accessibility write had no effect; falling back to paste")
+                pasteReplacement(text, target: target, completion: completion)
+            case .unknown:
+                completion(keepOnClipboard(text, .unconfirmed))
+            }
+        }
+    }
+
+    private static func keepOnClipboard(_ text: String, _ outcome: InPlaceReplacementOutcome) -> InPlaceReplacementOutcome {
+        ClipboardGuard.writeProtected(text, to: .general)
+        return outcome
+    }
+
+    private static func confirmSuccess(_ completion: (InPlaceReplacementOutcome) -> Void) {
+        // Tactile physical confirmation
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+        completion(.success)
+    }
+
+    /// Tier 2. The previous clipboard comes back only once the paste is seen to have landed,
+    /// so a slow app can never paste the old clipboard and an ignored paste loses nothing.
+    private static func pasteReplacement(
+        _ text: String,
+        target: ReplacementTarget,
+        completion: @escaping (InPlaceReplacementOutcome) -> Void
+    ) {
+        guard isTargetUnchanged(target) else {
+            return completion(keepOnClipboard(text, .targetChanged))
         }
 
-        return keepOnClipboard(.failed)
+        let before = content(of: target.textElement)
+        let pasteboard = NSPasteboard.general
+        let previousItems = ClipboardGuard.snapshot(of: pasteboard)
+        let changeCount = ClipboardGuard.writeProtected(text, to: pasteboard)
+
+        guard postCommandV() else { return completion(.failed) }
+
+        awaitEffect(of: text, on: target.textElement, before: before, timeout: 2.0) { effect in
+            guard effect == .applied else { return completion(.unconfirmed) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                ClipboardGuard.restore(previousItems, to: pasteboard, ifChangeCountIs: changeCount)
+            }
+            confirmSuccess(completion)
+        }
+    }
+
+    /// Polls the element until the replacement shows up or `timeout` passes.
+    private static func awaitEffect(
+        of text: String,
+        on element: AXUIElement,
+        before: ElementContent,
+        timeout: TimeInterval,
+        completion: @escaping (WriteEffect) -> Void
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+        func poll() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                let effect = ReplacementVerifier.effect(before: before, after: content(of: element), replacement: text)
+                if effect == .applied || Date() >= deadline {
+                    completion(effect)
+                } else {
+                    poll()
+                }
+            }
+        }
+        poll()
+    }
+
+    private static func content(of element: AXUIElement) -> ElementContent {
+        var raw: AnyObject?
+        let status = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &raw)
+        let value = status == .success ? ((raw as? String) ?? (raw as? NSAttributedString)?.string) : nil
+        return ElementContent(value: value, selectedText: selectedText(of: element), range: selectedRange(of: element))
     }
 
     // MARK: - Selection reading and verification
@@ -257,13 +332,8 @@ final class InPlaceTextReplacer {
         return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
     }
 
-    /// Simulates Cmd+V keystrokes to paste text into target applications that reject AX attribute writes.
-    /// The previous clipboard is restored once the target has had time to read it.
-    private static func pasteViaSyntheticCommandV(_ text: String) -> Bool {
-        let pasteboard = NSPasteboard.general
-        let previousItems = ClipboardGuard.snapshot(of: pasteboard)
-        let changeCount = ClipboardGuard.writeProtected(text, to: pasteboard)
-
+    /// Simulates Cmd+V in the focused application.
+    private static func postCommandV() -> Bool {
         let source = CGEventSource(stateID: .combinedSessionState)
         let vKeyCode: CGKeyCode = 9 // Virtual key code for 'V' (kVK_ANSI_V)
 
@@ -278,10 +348,6 @@ final class InPlaceTextReplacer {
         keyDown.post(tap: .cghidEventTap)
         usleep(15_000) // 15ms settle time
         keyUp.post(tap: .cghidEventTap)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            ClipboardGuard.restore(previousItems, to: pasteboard, ifChangeCountIs: changeCount)
-        }
 
         return true
     }

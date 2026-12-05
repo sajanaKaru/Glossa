@@ -738,19 +738,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.headlessTarget = nil
             self.headlessTargetBounds = nil
 
-            let outcome = InPlaceTextReplacer.replaceSelectedText(with: polishedText, target: target)
-            let message: String
-            switch outcome {
-            case .success:
-                return
-            case .uneditableTarget:
-                message = "Selected text is read-only. Polished text copied to clipboard."
-            case .targetChanged:
-                message = "App or selection changed. Polished text copied to clipboard."
-            case .failed:
-                message = "Could not replace text. Polished text copied to clipboard."
+            InPlaceTextReplacer.replaceSelectedText(with: polishedText, target: target) { outcome in
+                let message: String
+                switch outcome {
+                case .success:
+                    return
+                case .uneditableTarget:
+                    message = "Selected text is read-only. Polished text copied to clipboard."
+                case .targetChanged:
+                    message = "App or selection changed. Polished text copied to clipboard."
+                case .unconfirmed:
+                    message = "Couldn't confirm the replacement. Polished text is on the clipboard."
+                case .failed:
+                    message = "Could not replace text. Polished text copied to clipboard."
+                }
+                SelectionOverlayController.shared.showErrorHUD(message: message, near: targetBounds)
             }
-            SelectionOverlayController.shared.showErrorHUD(message: message, near: targetBounds)
         }
 
         viewModel.onPolishFailed = { [weak self] errorMsg in

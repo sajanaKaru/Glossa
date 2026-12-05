@@ -28,6 +28,8 @@ struct SecurityPolicyTests {
         providerErrors()
         keyFormat()
         keychain()
+        writeVerification()
+        clearThenSaveKey()
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -251,6 +253,71 @@ struct SecurityPolicyTests {
             expect(after == "sk-test-second-00000000000", "add then update round-trips")
         } catch {
             expect(false, "keychain round-trip threw \(error)")
+        }
+    }
+
+    // MARK: - Write verification (Safari / VS Code ignore a "successful" write)
+
+    static func writeVerification() {
+        let old = "me and him goes to the client office"
+        let new = "He and I are going to the client's office."
+        let length = old.utf16.count
+        let selected = ElementContent(value: "Hi,\n\(old)", selectedText: old, range: NSRange(location: 4, length: length))
+
+        func effect(_ after: ElementContent, before: ElementContent? = nil, replacement: String? = nil) -> WriteEffect {
+            ReplacementVerifier.effect(before: before ?? selected, after: after, replacement: replacement ?? new)
+        }
+        let caret = NSRange(location: 4 + new.utf16.count, length: 0)
+
+        expect(effect(selected) == .unchanged, "ignored write is detected")
+        expect(effect(ElementContent(value: "Hi,\n\(new)", selectedText: nil, range: caret)) == .applied, "applied write is detected")
+        expect(effect(ElementContent(value: "Hi,\r\nHe and I are going to the client's\u{00A0}office.", selectedText: nil, range: caret),
+                      before: ElementContent(value: "Hi,\r\n\(old)", selectedText: old, range: selected.range)) == .applied,
+               "CRLF and non-breaking space still match")
+        expect(effect(ElementContent(value: "Hi,\n", selectedText: nil, range: NSRange(location: 4, length: 0))) == .unknown,
+               "text removed but replacement absent is never retried")
+        expect(effect(ElementContent(value: selected.value, selectedText: nil, range: caret)) == .unknown,
+               "selection gone with same value is never retried")
+        expect(effect(ElementContent(value: nil, selectedText: nil, range: nil)) == .unknown, "unreadable element is never retried")
+
+        let noValue = ElementContent(value: nil, selectedText: old, range: selected.range)
+        expect(effect(noValue, before: noValue) == .unchanged, "ignored write without a value")
+        expect(effect(ElementContent(value: nil, selectedText: nil, range: caret), before: noValue) == .applied, "caret after replacement without a value")
+        expect(effect(ElementContent(value: nil, selectedText: new, range: nil), before: noValue) == .applied, "replacement left selected")
+
+        // The replacement already appears elsewhere in the document
+        let twice = ElementContent(value: "\(new)\n\(old)", selectedText: old, range: NSRange(location: new.utf16.count + 1, length: length))
+        expect(effect(twice, before: twice) == .unchanged, "existing copy of the replacement is not mistaken for success")
+    }
+
+    // MARK: - Key storage: clear, then save again (ported from QA b059291)
+
+    static func clearThenSaveKey() {
+        let service = "com.glossa.tests.\(UUID().uuidString)"
+        let account = KeychainHelper.defaultAccount // Groq
+        let flags = ["com.glossa.macos.hasExplicitlyDeletedKey", "com.lingobar.macos.hasExplicitlyDeletedKey"]
+        flags.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        let helper = KeychainHelper(service: service)
+        defer {
+            try? helper.deleteKey(account: account, service: service)
+            flags.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        }
+        do {
+            try helper.saveKey("gsk_madeUpFirstKey000000000", account: account, service: service)
+            try helper.deleteKey(account: account, service: service)
+            let cleared = try helper.getKey(account: account, service: service)
+            expect(cleared == nil, "cleared Groq key reads as absent")
+            try helper.saveKey("gsk_madeUpSecondKey00000000", account: account, service: service)
+            let resaved = try helper.getKey(account: account, service: service)
+            expect(resaved == "gsk_madeUpSecondKey00000000", "Groq key saved after Clear Key is readable again")
+
+            // State left behind by the earlier bug: only the LingoBar flag is still set
+            UserDefaults.standard.set(true, forKey: "com.lingobar.macos.hasExplicitlyDeletedKey")
+            try helper.saveKey("gsk_madeUpThirdKey000000000", account: account, service: service)
+            let recovered = try helper.getKey(account: account, service: service)
+            expect(recovered == "gsk_madeUpThirdKey000000000", "saving again recovers an affected install")
+        } catch {
+            expect(false, "clear/save round-trip threw \(error)")
         }
     }
 }

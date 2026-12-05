@@ -51,6 +51,58 @@ enum ReplacementGate {
     }
 }
 
+// MARK: - Write verification
+
+/// What a text element showed at one moment.
+struct ElementContent: Equatable {
+    let value: String?
+    let selectedText: String?
+    let range: NSRange?
+}
+
+enum WriteEffect: Equatable {
+    /// The replacement is visibly in place.
+    case applied
+    /// Nothing moved: the app ignored the write, so another method may be tried.
+    case unchanged
+    /// Cannot tell. Never write a second time; keep the result for the user.
+    case unknown
+}
+
+/// Some apps (Safari text areas, VS Code) report a successful write and ignore it,
+/// so success is decided by reading the element back.
+enum ReplacementVerifier {
+    static func effect(before: ElementContent, after: ElementContent, replacement: String) -> WriteEffect {
+        let wanted = normalized(replacement)
+
+        if let oldValue = before.value, let newValue = after.value {
+            if normalized(newValue) != normalized(oldValue) {
+                return normalized(newValue).contains(wanted) ? .applied : .unknown
+            }
+            return before.selectedText != nil && after.selectedText == before.selectedText ? .unchanged : .unknown
+        }
+
+        // No readable value: judge by the selection
+        if before.selectedText != nil, after.selectedText == before.selectedText, after.range == before.range {
+            return .unchanged
+        }
+        if let selected = after.selectedText, normalized(selected) == wanted {
+            return .applied
+        }
+        if let range = before.range,
+           after.range == NSRange(location: range.location + replacement.utf16.count, length: 0) {
+            return .applied
+        }
+        return .unknown
+    }
+
+    /// Web editors report CRLF and non-breaking spaces differently from what was written.
+    private static func normalized(_ text: String) -> String {
+        text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+    }
+}
+
 // MARK: - Synthetic Cmd+C guard
 
 enum SyntheticCopyPolicy {
