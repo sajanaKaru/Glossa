@@ -26,11 +26,43 @@ if private:
         s = f.read_text()
         s = s.replace("NSPasteboard.general", "QAConfig.board").replace("to: .general", "to: QAConfig.board")
         f.write_text(s)
-(out / "QAConfig.swift").write_text('''import AppKit
+# Replacement engine: Accessibility reads/writes and the ⌘V key press become fakes, so no harness can write into or
+# send keys to a real app. Without a fake set, a write fails and a paste is refused.
+sub("InPlaceTextReplacer.swift", "guard isElementEditable(target.textElement) else",
+    "guard QAAX.fake?.editable ?? false else", 1)
+sub("InPlaceTextReplacer.swift", "isTargetUnchanged(target) else", "QAAX.fake?.targetUnchanged ?? false else", 2)
+sub("InPlaceTextReplacer.swift", "let before = content(of: target.textElement)",
+    "let before = ElementContent(value: nil, selectedText: nil, range: nil)", 2)
+sub("InPlaceTextReplacer.swift", "let writeResult = AXUIElementSetAttributeValue(\n            target.textElement,\n"
+    "            kAXSelectedTextAttribute as CFString,\n            text as CFTypeRef\n        )",
+    "let writeResult = QAAX.fake?.write() ?? AXError.failure", 1)
+sub("InPlaceTextReplacer.swift", "let deadline = Date().addingTimeInterval(timeout)",
+    "if let fake = QAAX.fake { return completion(fake.effects.removeFirst()) }\n        let deadline = Date().addingTimeInterval(timeout)", 1)
+sub("InPlaceTextReplacer.swift", "guard postCommandV() else", "guard QAAX.fake?.paste() ?? false else", 1)
+(out / "QAReplacement.swift").write_text('''#if !GLOSSA_NO_SYSTEM_KEYCHAIN
+#error("Build the e2e harness with -D GLOSSA_NO_SYSTEM_KEYCHAIN")
+#endif
+import ApplicationServices
+final class QAAX {
+    static var fake: QAAX?
+    var editable = true, targetUnchanged = true
+    var writeResult = AXError.success
+    var effects: [WriteEffect] = []
+    var writes = 0, pastes = 0
+    func write() -> AXError { writes += 1; return writeResult }
+    func paste() -> Bool { pastes += 1; return true }
+}
+''')
+(out / "QAConfig.swift").write_text('''#if !GLOSSA_NO_SYSTEM_KEYCHAIN
+#error("Build the e2e harness with -D GLOSSA_NO_SYSTEM_KEYCHAIN; without it KeychainHelper would use the login Keychain")
+#endif
+import AppKit
 enum QAConfig {
     static var endpoint: URL? = ProcessInfo.processInfo.environment["QA_ENDPOINT"].flatMap(URL.init(string:))
     static let board = ''' + ('NSPasteboard(name: NSPasteboard.Name("com.glossa.qa.board"))' if private else 'NSPasteboard.general') + '''
+    static var noKey = false
     static func key(_ p: AIProvider) -> String? {
+        if noKey { return nil }
         if let f = ProcessInfo.processInfo.environment["QA_KEY_FILE_" + p.keychainAccount],
            let v = try? String(contentsOfFile: f, encoding: .utf8) { return v.trimmingCharacters(in: .whitespacesAndNewlines) }
         return "qa-fake-key-not-real"

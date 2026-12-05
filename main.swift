@@ -151,10 +151,212 @@ final class InlinePopoverPanel: NSPanel {
     }
 }
 
+// MARK: - Auto-replace messages
+extension InPlaceReplacementOutcome {
+    /// What the HUD says after auto-replace; nil when the text was replaced.
+    var hudMessage: String? {
+        switch self {
+        case .success: return nil
+        case .uneditableTarget: return "Selected text is read-only. Polished text copied to clipboard."
+        case .targetChanged: return "App or selection changed. Polished text copied to clipboard."
+        case .unconfirmed: return "Couldn't confirm the replacement. Polished text is on the clipboard."
+        case .failed: return "Could not replace text. Polished text copied to clipboard."
+        case .clipboardChanged: return CaptureNotice.replacementSkippedClipboardChanged
+        }
+    }
+}
+
 // MARK: - Action Trigger Modes
 enum ActionTriggerMode {
     case translate
     case rewrite
+}
+
+// MARK: - Shortcut controller: copy-based capture to request, cancellable
+
+/// What the controller needs from the window layer.
+protocol ShortcutPresenter: AnyObject {
+    func showSelectionPanel(near anchor: NSRect)
+    func showManualInput(near anchor: NSRect)
+    /// `persistent` warnings stay until the user dismisses them (they carry clipboard advice the user must be able to read).
+    func showWarning(_ message: String, near anchor: NSRect, persistent: Bool)
+}
+
+/// Runs the copy-based capture without blocking the main run loop and starts the provider request only
+/// from the finished capture. Esc, a second shortcut press or a click while it waits call
+/// `cancelCapture()`, after which no request can start. It cannot recall a request already sent.
+final class ShortcutController {
+    enum Outcome: Equatable {
+        case started(text: String)
+        case manualInput(notice: String?)
+        case warning(String)
+    }
+
+    private let viewModel: PopoverViewModel
+    private weak var presenter: ShortcutPresenter?
+    private var session: CopySession?
+    private(set) var lastOutcome: Outcome?
+    private(set) var lastCancelCleanup: CancelCleanup?
+    private var anchor = NSRect.zero
+    private var quarantine = CaptureQuarantine()
+    private let now: () -> Double
+    var isCapturing: Bool { session?.isActive ?? false }
+
+    init(viewModel: PopoverViewModel, presenter: ShortcutPresenter, now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
+        self.viewModel = viewModel
+        self.presenter = presenter
+        self.now = now
+    }
+
+    private func noteCancel(_ cleanup: CancelCleanup) {
+        // A changed clipboard does not prove our copy landed, so every sent ⌘C stays unresolved
+        if cleanup != .nothingToClean { quarantine.recordUnresolvedCopy(at: now()) }
+    }
+
+    func beginCopy(env: CopyEnvironment, mode: ActionTriggerMode, appName: String, anchor: NSRect, isTrusted: Bool) {
+        if let cleanup = session?.cancel() {
+            noteCancel(cleanup)
+            if let message = cleanup.userMessage {
+                presenter?.showWarning(message, near: self.anchor, persistent: true)
+            }
+        }
+        // An earlier ⌘C that has not landed yet could be taken for this capture's copy: send none for now
+        if quarantine.isActive(at: now()) {
+            self.anchor = anchor
+            lastCancelCleanup = nil
+            lastOutcome = .warning(CaptureNotice.captureHeldBack)
+            presenter?.showWarning(CaptureNotice.captureHeldBack, near: anchor, persistent: true)
+            return
+        }
+        lastOutcome = nil
+        lastCancelCleanup = nil
+        self.anchor = anchor
+        viewModel.resetToEmptyState()
+        viewModel.isAccessibilityTrusted = isTrusted
+        viewModel.activeTriggerMode = mode
+        let started = CopySession(env)
+        session = started
+        started.start { [weak self, weak started] result in
+            guard let self, let started, self.session === started else { return }
+            self.session = nil
+            self.finish(result, mode: mode, appName: appName, anchor: anchor, copySent: started.copySent)
+        }
+    }
+
+    /// True when a capture was waiting and has been stopped.
+    @discardableResult
+    func cancelCapture() -> Bool {
+        guard let session, session.isActive else { return false }
+        let cleanup = session.cancel()
+        self.session = nil
+        noteCancel(cleanup)
+        lastCancelCleanup = cleanup
+        if let message = cleanup.userMessage {
+            presenter?.showWarning(message, near: anchor, persistent: true)
+        }
+        return true
+    }
+
+    private func finish(_ result: CopyCaptureResult, mode: ActionTriggerMode, appName: String, anchor: NSRect, copySent: Bool) {
+        // Only an accepted capture counts as answered. Rejected, empty and unanswered ones may still be in flight
+        if case .text = result {} else if copySent { quarantine.recordUnresolvedCopy(at: now()) }
+        switch result {
+        case .text(let text):
+            viewModel.isManualInputMode = false
+            viewModel.inputText = text
+            viewModel.selectionSourceNote = CaptureNotice.source(appName: appName, replacesClipboard: mode == .rewrite)
+            presenter?.showSelectionPanel(near: anchor)
+            if mode == .rewrite {
+                viewModel.runProfessionalPolishAndCopy()
+            } else {
+                viewModel.runTranslate()
+            }
+            lastOutcome = .started(text: text)
+        case .noSelection:
+            openManual(notice: copySent ? CaptureNotice.noText : nil, anchor: anchor)
+        case .noChange:
+            openManual(notice: CaptureNotice.noChange, anchor: anchor)
+        case .uncertain(.focusUnavailable):
+            openManual(notice: CopyUncertainty.focusUnavailable.userMessage, anchor: anchor)
+        case .uncertain(.focusMonitoringUnavailable):
+            openManual(notice: CopyUncertainty.focusMonitoringUnavailable.userMessage, anchor: anchor)
+        case .uncertain(let reason):
+            // Once ⌘C was sent the clipboard may hold the selection, and Glossa never removes it
+            let message = copySent ? reason.userMessage + " " + CaptureNotice.clipboardAfterRejectedCopy : reason.userMessage
+            lastOutcome = .warning(message)
+            presenter?.showWarning(message, near: anchor, persistent: copySent)
+        }
+    }
+
+    private func openManual(notice: String?, anchor: NSRect) {
+        viewModel.isManualInputMode = true
+        viewModel.manualInputNotice = notice ?? ""
+        lastOutcome = .manualInput(notice: notice)
+        presenter?.showManualInput(near: anchor)
+    }
+}
+
+// MARK: - Input routing (Esc, click, scroll)
+
+/// The warning window, as far as the input rules need it.
+protocol ErrorHUDControlling: AnyObject {
+    var isErrorHUDVisible: Bool { get }
+    /// True for a warning that stays until the user dismisses it (Esc, its close button or the next capture).
+    var isPersistentWarningVisible: Bool { get }
+    func hideErrorHUD()
+}
+
+/// What Esc, a click and a scroll do. The NSEvent monitors call this and nothing else, so the rules run against
+/// fakes in tests; the monitors themselves (and the real windows) are not exercised there.
+final class InputDismissalRouter {
+    private let shortcut: ShortcutController
+    private let hud: ErrorHUDControlling
+    private let isPopoverVisible: () -> Bool
+    private let dismissPopover: () -> Void
+    private let isHeadlessActive: () -> Bool
+    private let cancelHeadless: () -> Void
+
+    init(shortcut: ShortcutController, hud: ErrorHUDControlling, isPopoverVisible: @escaping () -> Bool,
+         dismissPopover: @escaping () -> Void, isHeadlessActive: @escaping () -> Bool, cancelHeadless: @escaping () -> Void) {
+        self.shortcut = shortcut
+        self.hud = hud
+        self.isPopoverVisible = isPopoverVisible
+        self.dismissPopover = dismissPopover
+        self.isHeadlessActive = isHeadlessActive
+        self.cancelHeadless = cancelHeadless
+    }
+
+    /// Esc: stops a waiting capture first, then a headless polish, then the warning, then the popover. True when used.
+    @discardableResult
+    func escape() -> Bool {
+        if shortcut.cancelCapture() { return true }
+        if isHeadlessActive() { cancelHeadless(); return true }
+        if hud.isErrorHUDVisible { hud.hideErrorHUD(); return true }
+        if isPopoverVisible() { dismissPopover(); return true }
+        return false
+    }
+
+    /// A click in another app. Stops a waiting capture. A passing error is cleared by it, but the warning that
+    /// this very event raised, or an earlier persistent one, stays so the user can read it.
+    func click(insidePopover: Bool) {
+        shortcut.cancelCapture()
+        clearPassingError()
+        guard isPopoverVisible(), !insidePopover else { return }
+        DispatchQueue.main.async { [dismissPopover] in dismissPopover() }
+    }
+
+    func scroll() {
+        shortcut.cancelCapture()
+        clearPassingError()
+        guard isPopoverVisible() else { return }
+        DispatchQueue.main.async { [dismissPopover] in dismissPopover() }
+    }
+
+    private func clearPassingError() {
+        DispatchQueue.main.async { [hud] in
+            if hud.isErrorHUDVisible && !hud.isPersistentWarningVisible { hud.hideErrorHUD() }
+        }
+    }
 }
 
 // MARK: - App Delegate & Coordinate-Anchored Inline Popover Lifecycle
@@ -175,6 +377,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var hostingController: NSHostingController<InlinePopoverView>?
     private var cancellables = Set<AnyCancellable>()
     private var currentAnchorRect: NSRect?
+    private lazy var shortcutController = ShortcutController(viewModel: viewModel, presenter: self)
+    private lazy var inputRouter = InputDismissalRouter(
+        shortcut: shortcutController,
+        hud: SelectionOverlayController.shared,
+        isPopoverVisible: { [weak self] in self?.panel.isVisible ?? false },
+        dismissPopover: { [weak self] in self?.dismissPopover() },
+        isHeadlessActive: { [weak self] in self?.isHeadlessPolishActive ?? false },
+        cancelHeadless: { [weak self] in self?.cancelHeadlessPolish() }
+    )
 
     // Headless Polish & Selection Replacement state
     var isHeadlessPolishActive: Bool = false
@@ -429,15 +640,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else if event.keyCode == 53 { // Esc key
                 DispatchQueue.main.async {
-                    if self?.isHeadlessPolishActive == true {
-                        self?.cancelHeadlessPolish()
-                    } else if SelectionOverlayController.shared.isErrorHUDVisible {
-                        SelectionOverlayController.shared.hideErrorHUD()
-                    } else if self?.panel.isVisible == true {
-                        self?.dismissPopover()
-                    }
+                    self?.inputRouter.escape()
                 }
-            } else if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && (self?.panel.isVisible == true) && (self?.viewModel.needsSendConfirmation == false) { // Option + Return to polish
+            } else if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && (self?.panel.isVisible == true) { // Option + Return to polish
                 DispatchQueue.main.async {
                     self?.viewModel.runProfessionalPolishAndCopy()
                 }
@@ -448,18 +653,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self = self else { return event }
             if event.keyCode == 53 { // Esc key
-                if self.isHeadlessPolishActive {
-                    self.cancelHeadlessPolish()
-                    return nil
-                }
-                if SelectionOverlayController.shared.isErrorHUDVisible {
-                    SelectionOverlayController.shared.hideErrorHUD()
-                    return nil
-                }
-                if self.panel.isVisible {
-                    self.dismissPopover()
-                    return nil
-                }
+                if self.inputRouter.escape() { return nil }
             }
             guard self.panel.isVisible else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -467,7 +661,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.triggerInstantAction(mode: .rewrite)
                 return nil
             }
-            if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) && !self.viewModel.needsSendConfirmation { // Option + Return
+            if flags.contains(.option) && (event.keyCode == 36 || event.keyCode == 76) { // Option + Return
                 self.viewModel.runProfessionalPolishAndCopy()
                 return nil
             }
@@ -477,32 +671,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // 4. Global Mouse Down Monitor to dismiss when clicking outside
         globalMouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self = self else { return }
-            if SelectionOverlayController.shared.isErrorHUDVisible {
-                DispatchQueue.main.async {
-                    SelectionOverlayController.shared.hideErrorHUD()
-                }
-            }
-            guard self.panel.isVisible else { return }
-            let clickLocation = NSEvent.mouseLocation
-            if !self.panel.frame.contains(clickLocation) {
-                DispatchQueue.main.async {
-                    self.dismissPopover()
-                }
-            }
+            self.inputRouter.click(insidePopover: self.panel.frame.contains(NSEvent.mouseLocation))
         }
 
         // 5. Global Scroll Monitor to dismiss on page / window scroll
         globalScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel]) { [weak self] _ in
-            guard let self = self else { return }
-            if SelectionOverlayController.shared.isErrorHUDVisible {
-                DispatchQueue.main.async {
-                    SelectionOverlayController.shared.hideErrorHUD()
-                }
-            }
-            guard self.panel.isVisible else { return }
-            DispatchQueue.main.async {
-                self.dismissPopover()
-            }
+            self?.inputRouter.scroll()
         }
     }
 
@@ -580,7 +754,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
-        viewModel.$needsSendConfirmation
+        viewModel.$selectionSourceNote
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updatePopoverSize()
+            }
+            .store(in: &cancellables)
+
+        viewModel.$manualInputNotice
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updatePopoverSize()
@@ -600,6 +781,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
 
         viewModel.$polishedAutoCopiedToast
+            .sink { [weak self] _ in
+                self?.updatePopoverSize()
+            }
+            .store(in: &cancellables)
+
+        viewModel.$polishClipboardNotice
             .sink { [weak self] _ in
                 self?.updatePopoverSize()
             }
@@ -626,6 +813,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func triggerInstantAction(mode: ActionTriggerMode = .translate) {
+        // A second press while Glossa waits for the copy stops the wait; nothing is sent
+        if shortcutController.cancelCapture() {
+            return
+        }
         if isHeadlessPolishActive {
             cancelHeadlessPolish()
             return
@@ -635,6 +826,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             dismissPopover()
             return
         }
+
+        // A persistent clipboard warning stays until the user dismisses it; a new capture does not remove it
 
         // 1. Check Accessibility permissions and prompt system dialog if not trusted
         let isTrusted = AXIsProcessTrusted()
@@ -663,8 +856,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Read-only, unverifiable or copied selections fall through to the standard popover dialog
 
+        if captureResult.text?.isEmpty != false, let environment = captureResult.copyEnvironment {
+            // Accessibility had no selection: read it with a simulated copy, step by step, so Esc still works
+            shortcutController.beginCopy(env: environment, mode: mode, appName: captureResult.copyAppName, anchor: captureResult.bounds, isTrusted: isTrusted)
+            return
+        }
+
         if let text = captureResult.text, !text.isEmpty {
-            // Selected text found
+            // Selected text found through Accessibility
             viewModel.isManualInputMode = false
             panel.allowKeyForInput = false
             viewModel.inputText = text
@@ -672,10 +871,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             positionPanel(anchoredTo: captureResult.bounds, desiredHeight: 140)
             panel.orderFrontRegardless()
 
-            if captureResult.requiresConfirmation {
-                // Text came from a simulated copy: nothing is sent until the user clicks.
-                viewModel.needsSendConfirmation = true
-            } else if mode == .rewrite {
+            if mode == .rewrite {
                 viewModel.runProfessionalPolishAndCopy()
             } else {
                 viewModel.runTranslate()
@@ -716,20 +912,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.headlessTarget = nil
             self.headlessTargetBounds = nil
 
-            InPlaceTextReplacer.replaceSelectedText(with: polishedText, target: target) { outcome in
-                let message: String
-                switch outcome {
-                case .success:
-                    return
-                case .uneditableTarget:
-                    message = "Selected text is read-only. Polished text copied to clipboard."
-                case .targetChanged:
-                    message = "App or selection changed. Polished text copied to clipboard."
-                case .unconfirmed:
-                    message = "Couldn't confirm the replacement. Polished text is on the clipboard."
-                case .failed:
-                    message = "Could not replace text. Polished text copied to clipboard."
-                }
+            InPlaceTextReplacer.replaceSelectedText(with: polishedText, target: target, clipboardBaseline: self.viewModel.polishClipboardBaseline) { outcome in
+                guard let message = outcome.hudMessage else { return }
                 SelectionOverlayController.shared.showErrorHUD(message: message, near: targetBounds)
             }
         }
@@ -804,8 +988,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var bounds: NSRect
         /// Set only when the selection was read through Accessibility and can be re-verified.
         var target: ReplacementTarget?
-        /// True when the text came from a simulated Cmd+C.
-        var requiresConfirmation = false
+        /// Set when Accessibility gave no selection and a simulated copy may be tried.
+        var copyEnvironment: LiveCopyEnvironment?
+        var copyAppName = "the front app"
     }
 
     /// Captures selected text and converts its AX screen bounds to AppKit desktop coordinates
@@ -872,61 +1057,158 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Fallback: synthetic Cmd+C when AX APIs do not expose the selection
+        // Fallback: a simulated Cmd+C may be tried when AX APIs do not expose the selection (run by ShortcutController)
         if capture.text == nil,
            SyntheticCopyPolicy.mayCopy(
                isSecureInputActive: IsSecureEventInputEnabled(),
                role: role,
                subrole: subrole,
                selectedRangeLength: focusedElement.flatMap { InPlaceTextReplacer.selectedRange(of: $0)?.length }
-           ),
-           let copied = copySelectedTextViaSyntheticCommandC() {
-            capture.text = copied
-            capture.requiresConfirmation = true
+           ) {
+            capture.copyAppName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "the front app"
+            capture.copyEnvironment = LiveCopyEnvironment(
+                focusedElement: focusedElement,
+                originalPID: frontmostPID,
+                reliableSelectionLength: SyntheticCopyPolicy.reliableLength(
+                    role: role,
+                    rangeLength: focusedElement.flatMap { InPlaceTextReplacer.selectedRange(of: $0)?.length }
+                )
+            )
         }
 
         return capture
     }
+}
 
-    /// Simulates Cmd+C to capture highlighted text, then puts the previous clipboard back.
-    private func copySelectedTextViaSyntheticCommandC() -> String? {
-        let pasteboard = NSPasteboard.general
-        let previousItems = ClipboardGuard.snapshot(of: pasteboard)
-        let initialChangeCount = pasteboard.changeCount
+extension AppDelegate: ShortcutPresenter {
+    func showSelectionPanel(near anchor: NSRect) {
+        currentAnchorRect = anchor
+        panel.allowKeyForInput = false
+        positionPanel(anchoredTo: anchor, desiredHeight: 140)
+        panel.orderFrontRegardless()
+    }
 
+    func showManualInput(near anchor: NSRect) {
+        currentAnchorRect = anchor
+        panel.allowKeyForInput = true
+        positionPanel(anchoredTo: anchor, desiredHeight: 140)
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func showWarning(_ message: String, near anchor: NSRect, persistent: Bool) {
+        SelectionOverlayController.shared.showErrorHUD(message: message, near: anchor, persistent: persistent)
+    }
+}
+
+/// Counts focus and front-app change events of one app as the system delivers them, so a swap that starts and ends
+/// between two samples is still noticed. It observes only; it cannot say what had focus at the instant of the copy.
+final class FocusEventMonitor {
+    private(set) var count = 0
+    private var observer: AXObserver?
+    private var activation: NSObjectProtocol?
+
+    /// False when the app cannot be observed (no Accessibility trust, no focus-change notification support).
+    func start(pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            Unmanaged<FocusEventMonitor>.fromOpaque(refcon).takeUnretainedValue().count += 1
+        }
+        var created: AXObserver?
+        guard AXObserverCreate(pid, callback, &created) == .success, let created else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let focusResult = AXObserverAddNotification(created, app, kAXFocusedUIElementChangedNotification as CFString, refcon)
+        guard focusResult == .success || focusResult == .notificationAlreadyRegistered else { return false }
+        // Best effort: not every app reports window focus separately
+        _ = AXObserverAddNotification(created, app, kAXFocusedWindowChangedNotification as CFString, refcon)
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+        observer = created
+        activation = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.count += 1 }
+        return true
+    }
+
+    func stop() {
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+        observer = nil
+        if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
+        activation = nil
+    }
+
+    deinit { stop() }
+}
+
+/// The real keyboard, front app and Accessibility behind `CopySession`.
+final class LiveCopyEnvironment: CopyEnvironment {
+    let pasteboard = NSPasteboard.general
+    let reliableSelectionLength: Int?
+    let originalPID: pid_t?
+    private let focusedElement: AXUIElement?
+    private let startedAt = DispatchTime.now()
+
+    init(focusedElement: AXUIElement?, originalPID: pid_t?, reliableSelectionLength: Int?) {
+        self.focusedElement = focusedElement
+        self.originalPID = originalPID
+        self.reliableSelectionLength = reliableSelectionLength
+    }
+
+    var hasOriginalFocus: Bool { focusedElement != nil }
+
+    private var monitor: FocusEventMonitor?
+    var focusEventCount: Int { monitor?.count ?? 0 }
+
+    func beginFocusMonitoring() -> Bool {
+        guard let originalPID else { return false }
+        let started = FocusEventMonitor()
+        guard started.start(pid: originalPID) else { return false }
+        monitor = started
+        return true
+    }
+
+    func endFocusMonitoring() {
+        monitor?.stop()
+        monitor = nil
+    }
+
+    func target() -> TargetState {
+        // Same field only when both reads succeeded and are the identical element; a missing read is "not the same"
+        var isSame = false
+        if let before = focusedElement, let now = InPlaceTextReplacer.currentFocusedElement() {
+            isSame = CFEqual(before, now)
+        }
+        return TargetState(
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            isSameFocusedElement: isSame,
+            selectedText: nil,
+            selectedRange: focusedElement.flatMap { InPlaceTextReplacer.selectedRange(of: $0) }
+        )
+    }
+
+    func postCopy() -> Bool {
         let source = CGEventSource(stateID: .combinedSessionState)
         let cKeyCode: CGKeyCode = 8 // kVK_ANSI_C
-
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: cKeyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: cKeyCode, keyDown: false) else {
-            return nil
+            return false
         }
-
         keyDown.flags = .maskCommand
         keyUp.flags = []
-
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
+        return true
+    }
 
-        // Poll pasteboard for up to 150ms (15 iterations x 10ms)
-        var copiedString: String? = nil
-        for _ in 0..<15 {
-            usleep(10_000)
-            if pasteboard.changeCount != initialChangeCount {
-                // Skip entries a password manager marked as concealed
-                let isConcealed = pasteboard.types?.contains(ClipboardGuard.concealedType) ?? false
-                if !isConcealed, let str = pasteboard.string(forType: .string) {
-                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        copiedString = trimmed
-                    }
-                }
-                ClipboardGuard.restore(previousItems, to: pasteboard)
-                break
-            }
-        }
+    func schedule(afterMilliseconds: Int, _ work: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(afterMilliseconds), execute: work)
+    }
 
-        return copiedString
+    func elapsedMilliseconds() -> Int {
+        Int((DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000)
     }
 }
 
@@ -948,11 +1230,36 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     @Published var polishedOutputText: String = ""
     @Published var polishedAutoCopiedToast: Bool = false
     @Published var polishedCopied: Bool = false
+    /// Set when the automatic copy was skipped because the clipboard changed during the request.
+    @Published var polishClipboardNotice: String = ""
     @Published var polishErrorMessage: String = ""
     @Published var activeTriggerMode: ActionTriggerMode = .translate
-    /// Set when the text came from a simulated copy and has not been sent yet.
-    @Published var needsSendConfirmation: Bool = false
+    /// Set when the text came from a simulated copy, for example "Copied with ⌘C from Safari · source not verified".
+    @Published var selectionSourceNote: String = ""
+    /// Set only when a provider request was actually started; cleared on reset and at the start of each run.
+    @Published var requestSentTo: AIProvider?
+    enum RequestSide { case translate, polish }
+    /// Which output the current request fills: translate and rewrite-and-polish keep separate output and error fields,
+    /// so the banner reads only the current request's own side, never what an earlier request left on the other.
+    var activeRequestSide: RequestSide?
+    /// Shown in the manual input pill when the shortcut could not read a selection.
+    @Published var manualInputNotice: String = ""
+    var requestLifecycleNote: String {
+        guard !selectionSourceNote.isEmpty else { return "" }
+        return CaptureNotice.requestLine(
+            source: selectionSourceNote,
+            state: CaptureNotice.state(
+                sentTo: requestSentTo?.displayName,
+                hasReply: activeRequestSide == .polish ? !polishedOutputText.isEmpty : activeRequestSide == .translate ? !outputText.isEmpty : false,
+                hasError: activeRequestSide == .polish ? !polishErrorMessage.isEmpty : activeRequestSide == .translate ? !errorMessage.isEmpty : false
+            )
+        )
+    }
     var copiesPolishResultAutomatically: Bool = true
+    /// Clipboard change count when the polish request started. An automatic copy of the result, or the clipboard
+    /// fallback of an in-place replacement, is made only if the count is still this: a copy made by another app
+    /// while the request ran is not overwritten. A check, not a lock: a write between check and copy is not caught.
+    private(set) var polishClipboardBaseline: Int?
 
     // Backward compatibility aliases
     var isTranslating: Bool {
@@ -1107,18 +1414,24 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         polishedOutputText = ""
         polishedAutoCopiedToast = false
         polishedCopied = false
+        polishClipboardNotice = ""
+        polishClipboardBaseline = nil
         polishErrorMessage = ""
         activeTriggerMode = .translate
-        needsSendConfirmation = false
+        selectionSourceNote = ""
+        manualInputNotice = ""
+        requestSentTo = nil
+        activeRequestSide = nil
         copiesPolishResultAutomatically = true
     }
 
     func runTranslate() {
         guard !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        needsSendConfirmation = false
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
         cancelInFlightTask()
+        requestSentTo = nil
+        activeRequestSide = .translate
 
         let provider = AIProvider.current
         self.activeProvider = provider
@@ -1184,6 +1497,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         let task = session.dataTask(with: request)
         task.taskDescription = requestId.uuidString
         self.currentTask = task
+        requestSentTo = provider
         task.resume()
     }
 
@@ -1192,6 +1506,8 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
         cancelInFlightTask()
+        requestSentTo = nil
+        activeRequestSide = .translate
 
         let provider = AIProvider.current
         self.activeProvider = provider
@@ -1257,6 +1573,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         let task = session.dataTask(with: request)
         task.taskDescription = requestId.uuidString
         self.currentTask = task
+        requestSentTo = provider
         task.resume()
     }
 
@@ -1279,8 +1596,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     func runProfessionalPolishAndCopy() {
         guard !isPolishing, !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
-        needsSendConfirmation = false
         cancelPolishTask()
+        requestSentTo = nil
+        activeRequestSide = .polish
 
         let provider = AIProvider.current
         self.activeProvider = provider
@@ -1317,7 +1635,9 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         polishErrorMessage = ""
         polishedOutputText = ""
         polishedCopied = false
+        polishClipboardNotice = ""
         polishedAutoCopiedToast = false
+        polishClipboardBaseline = NSPasteboard.general.changeCount
         polishStatusCode = 200
         polishIsEventStream = false
         polishStream = PolishStreamAccumulator()
@@ -1350,12 +1670,18 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         let task = session.dataTask(with: request)
         task.taskDescription = requestId.uuidString
         self.polishTask = task
+        requestSentTo = provider
         task.resume()
     }
 
     private func autoCopyPolishedText(_ text: String) {
         guard !text.isEmpty else { return }
-        ClipboardGuard.writeProtected(text, to: .general)
+        guard ClipboardGuard.writeProtectedIfUnchanged(text, to: NSPasteboard.general, since: polishClipboardBaseline) else {
+            polishedCopied = false
+            polishClipboardNotice = CaptureNotice.resultNotCopied
+            return
+        }
+        polishClipboardNotice = ""
         showCopiedConfirmation()
     }
 
@@ -1384,6 +1710,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
     func copyPolishedText() {
         guard !polishedOutputText.isEmpty else { return }
         // An explicit Copy click is a normal clipboard write.
+        polishClipboardNotice = ""
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(polishedOutputText, forType: .string)
         showCopiedConfirmation()
@@ -1921,6 +2248,13 @@ struct InlinePopoverView: View {
 
             // Manual Input Mode (shown when no text was selected)
             if vm.isManualInputMode && vm.outputText.isEmpty && !vm.isLoading && vm.polishedOutputText.isEmpty && !vm.isPolishing {
+                if !vm.manualInputNotice.isEmpty {
+                    Text(vm.manualInputNotice)
+                        .font(.system(size: 10))
+                        .foregroundColor(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack(spacing: 6) {
                     TextField(
                         vm.activeTriggerMode == .rewrite ? "Type English text to polish & rewrite..." : "Type English text to translate...",
@@ -1961,33 +2295,12 @@ struct InlinePopoverView: View {
                 }
             }
 
-            // Confirmation before sending text obtained by a simulated copy
-            if vm.needsSendConfirmation {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Check the copied text. Nothing has been sent yet.")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.secondary)
-                    ScrollView(.vertical, showsIndicators: true) {
-                        Text(vm.inputText)
-                            .font(.system(size: 12))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: 60)
-                    Button(vm.activeTriggerMode == .rewrite
-                           ? "Send to \(vm.activeProvider.displayName) & Polish"
-                           : "Send to \(vm.activeProvider.displayName) & Translate") {
-                        if vm.activeTriggerMode == .rewrite {
-                            vm.runProfessionalPolishAndCopy()
-                        } else {
-                            vm.runTranslate()
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                }
-                .padding(8)
-                .background(Color.secondary.opacity(0.08))
-                .cornerRadius(8)
+            // Where the text came from and where it went; the clipboard cannot prove who wrote it
+            if !vm.selectionSourceNote.isEmpty {
+                Text(vm.requestLifecycleNote)
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             // Preserved Sinhala Translation Card
@@ -2047,7 +2360,7 @@ struct InlinePopoverView: View {
             }
 
             // Action Bar: Make Professional Button
-            if !vm.needsSendConfirmation && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 HStack {
                     Button(action: {
                         vm.runProfessionalPolishAndCopy()
@@ -2169,6 +2482,14 @@ struct InlinePopoverView: View {
                         }
                         .frame(maxHeight: 140)
                     }
+
+                    if !vm.polishClipboardNotice.isEmpty {
+                        Text(vm.polishClipboardNotice)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
                 .padding(8)
                 .background(Color.purple.opacity(0.08))
@@ -2205,9 +2526,7 @@ struct InlinePopoverView: View {
 
             // Subdued Hint
             HStack {
-                Text(vm.needsSendConfirmation
-                    ? "Esc to dismiss"
-                    : vm.isManualInputMode && vm.outputText.isEmpty && vm.polishedOutputText.isEmpty
+                Text(vm.isManualInputMode && vm.outputText.isEmpty && vm.polishedOutputText.isEmpty
                     ? (vm.activeTriggerMode == .rewrite ? "Press ↵ to polish • Esc to dismiss" : "Press ↵ to translate • ⌥↵ to polish • Esc to dismiss")
                     : "⌥↵ to polish • Click text to copy • Esc to dismiss")
                     .font(.system(size: 9.5))

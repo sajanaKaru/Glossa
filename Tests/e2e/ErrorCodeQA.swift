@@ -1,3 +1,6 @@
+#if !GLOSSA_NO_SYSTEM_KEYCHAIN
+#error("Build the e2e harness with -D GLOSSA_NO_SYSTEM_KEYCHAIN (Tests/e2e scripts do); without it KeychainHelper would use the login Keychain")
+#endif
 import AppKit
 
 // REG-10 (Gemini error codes) and REG-08 (retired model fallback), against the fake provider.

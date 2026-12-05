@@ -11,6 +11,9 @@ enum InPlaceReplacementOutcome: Equatable {
     /// A write was attempted but the text could not be seen to change.
     case unconfirmed
     case failed
+    /// The clipboard changed during the request, so the result was not put on it (another app's copy is not overwritten).
+    /// Whether the text was replaced is only known if the outcome is `.success`.
+    case clipboardChanged
 }
 
 /// Where the selection was captured, so it can be re-verified before replacing.
@@ -28,24 +31,27 @@ final class InPlaceTextReplacer {
     /// - Tier 1: Direct Accessibility attribute write (`kAXSelectedTextAttribute`).
     /// - Tier 2: Synthetic `Cmd + V` paste, if Tier 1 fails or is silently ignored.
     /// The target is re-verified before each write, and success is reported only after the text
-    /// is read back changed. On any other outcome the result is left on the clipboard.
+    /// is read back changed. On any other outcome the result is left on the clipboard, but only if the clipboard
+    /// is still at `clipboardBaseline` (the change count when the request began); otherwise it is not touched and
+    /// the outcome is `.clipboardChanged`. The paste tier needs the clipboard, so it is not tried in that case.
     /// Call on the main thread; `completion` is called on the main thread.
     static func replaceSelectedText(
         with text: String,
         target: ReplacementTarget?,
+        clipboardBaseline: Int?,
         completion: @escaping (InPlaceReplacementOutcome) -> Void
     ) {
         let text = ReplacementGate.removingControlCharacters(text)
         guard !text.isEmpty else { return completion(.failed) }
 
-        guard let target else { return completion(keepOnClipboard(text, .targetChanged)) }
+        guard let target else { return completion(keepOnClipboard(text, clipboardBaseline, .targetChanged)) }
 
         // Read-only target (e.g. Preview PDF, static text, uneditable document)
         guard isElementEditable(target.textElement) else {
-            return completion(keepOnClipboard(text, .uneditableTarget))
+            return completion(keepOnClipboard(text, clipboardBaseline, .uneditableTarget))
         }
         guard isTargetUnchanged(target) else {
-            return completion(keepOnClipboard(text, .targetChanged))
+            return completion(keepOnClipboard(text, clipboardBaseline, .targetChanged))
         }
 
         // Nothing to change
@@ -60,7 +66,7 @@ final class InPlaceTextReplacer {
             text as CFTypeRef
         )
         guard writeResult == .success else {
-            return pasteReplacement(text, target: target, completion: completion)
+            return pasteReplacement(text, target: target, clipboardBaseline: clipboardBaseline, completion: completion)
         }
 
         awaitEffect(of: text, on: target.textElement, before: before, timeout: 0.6) { effect in
@@ -69,15 +75,15 @@ final class InPlaceTextReplacer {
                 confirmSuccess(completion)
             case .unchanged:
                 NSLog("[Glossa] Accessibility write had no effect; falling back to paste")
-                pasteReplacement(text, target: target, completion: completion)
+                pasteReplacement(text, target: target, clipboardBaseline: clipboardBaseline, completion: completion)
             case .unknown:
-                completion(keepOnClipboard(text, .unconfirmed))
+                completion(keepOnClipboard(text, clipboardBaseline, .unconfirmed))
             }
         }
     }
 
-    private static func keepOnClipboard(_ text: String, _ outcome: InPlaceReplacementOutcome) -> InPlaceReplacementOutcome {
-        ClipboardGuard.writeProtected(text, to: .general)
+    private static func keepOnClipboard(_ text: String, _ clipboardBaseline: Int?, _ outcome: InPlaceReplacementOutcome) -> InPlaceReplacementOutcome {
+        guard ClipboardGuard.writeProtectedIfUnchanged(text, to: .general, since: clipboardBaseline) else { return .clipboardChanged }
         return outcome
     }
 
@@ -92,10 +98,15 @@ final class InPlaceTextReplacer {
     private static func pasteReplacement(
         _ text: String,
         target: ReplacementTarget,
+        clipboardBaseline: Int?,
         completion: @escaping (InPlaceReplacementOutcome) -> Void
     ) {
         guard isTargetUnchanged(target) else {
-            return completion(keepOnClipboard(text, .targetChanged))
+            return completion(keepOnClipboard(text, clipboardBaseline, .targetChanged))
+        }
+        // The paste overwrites the clipboard for a moment and, if it is not seen to land, leaves the result there
+        guard ClipboardGuard.isUnchanged(NSPasteboard.general, since: clipboardBaseline) else {
+            return completion(.clipboardChanged)
         }
 
         let before = content(of: target.textElement)

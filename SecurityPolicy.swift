@@ -109,7 +109,7 @@ enum SyntheticCopyPolicy {
     private static let textInputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox"]
 
     /// Whether Cmd+C may be simulated when Accessibility returned no selected text.
-    /// Text obtained this way must still be confirmed by a click before it is sent.
+    /// The copy is then checked by `CopyPolicy` before anything is sent.
     static func mayCopy(
         isSecureInputActive: Bool,
         role: String?,
@@ -126,6 +126,338 @@ enum SyntheticCopyPolicy {
         }
         return true
     }
+
+    /// The selected length to check copied text against: only text inputs report it reliably.
+    static func reliableLength(role: String?, rangeLength: Int?) -> Int? {
+        guard let role, textInputRoles.contains(role), let rangeLength, rangeLength > 0 else { return nil }
+        return rangeLength
+    }
+}
+
+// MARK: - Copy-based selection capture
+
+/// Everything observed around one simulated Cmd+C, with the text still untrimmed.
+struct CopyAttempt: Equatable {
+    /// Milliseconds after the key press at which the clipboard first changed; nil if it never did.
+    var clipboardChangedAfterMs: Int? = 20
+    var changeCountAtCopy = 7
+    var changeCountNow = 7
+    var hasSensitiveMarker = false
+    var copiedText: String? = "Hello world"
+    var pidBefore: pid_t? = 4101
+    var pidAfter: pid_t? = 4101
+    var isSameFocusedElement = true
+    var rangeBefore: NSRange?
+    var rangeAfter: NSRange?
+    /// The app, field and selection at the moment the clipboard first changed; nil when not observed.
+    /// Without it, a field that held focus only during the copy would go unnoticed.
+    var atCopy: TargetState?
+    /// Focus or front-app change events delivered by the system while the copy ran. A swap that begins and ends
+    /// between two samples leaves no trace in the samples, but still raises these.
+    var focusEvents = 0
+    /// Length of the selection that a text input reported before copying; nil when the app's range cannot be trusted.
+    var expectedLength: Int?
+}
+
+enum CopyUncertainty: String, CaseIterable {
+    case stale, appChanged, focusChanged, selectionChanged, clipboardChangedAgain, sensitiveClipboard, lengthMismatch
+    /// No focused field could be read, so the copy cannot be tied to the app and field the user was in.
+    case focusUnavailable
+    /// The app does not accept focus-change observation, so a swap between samples could go unseen.
+    case focusMonitoringUnavailable
+
+    var userMessage: String {
+        switch self {
+        case .stale: return "Copying the selection took too long to trust. Nothing was sent. Select the text and try again."
+        case .appChanged: return "Another app came to the front while copying. Nothing was sent. Select the text and try again."
+        case .focusChanged: return "The focused field changed while copying. Nothing was sent. Select the text and try again."
+        case .selectionChanged: return "The selection changed while copying. Nothing was sent. Select the text and try again."
+        case .clipboardChangedAgain: return "The clipboard changed again while copying, so the copied text can't be trusted. Nothing was sent. Try again."
+        case .sensitiveClipboard: return "The clipboard holds a protected item (such as a password), so Glossa did not read it. Nothing was sent."
+        case .lengthMismatch: return "The copied text doesn't match the selection. Nothing was sent. Select the text and try again."
+        case .focusUnavailable: return "Glossa couldn't tell which field is focused, so it did not copy your selection. Nothing was sent. Type or paste the text instead."
+        case .focusMonitoringUnavailable: return "Glossa can't watch this app for focus changes, so it did not copy your selection. Nothing was sent. Type or paste the text instead."
+        }
+    }
+}
+
+enum CopyVerdict: Equatable {
+    case accept(String)
+    /// The clipboard changed, but what was copied has no text.
+    case noSelection
+    /// The clipboard never changed in the wait. Either nothing was selected or the app has not copied yet.
+    case noChange
+    /// Something looked wrong. No provider request may follow.
+    case uncertain(CopyUncertainty)
+}
+
+/// Decides whether text that a simulated copy put on the clipboard can be sent without a click.
+/// macOS does not say which app wrote the clipboard, so this accepts only a single, prompt change
+/// while the front app, focused field and selection stayed as they were. It cannot prove who wrote it.
+enum CopyPolicy {
+    static let freshnessLimitMs = 200
+
+    static func evaluate(_ attempt: CopyAttempt) -> CopyVerdict {
+        guard let changedAfter = attempt.clipboardChangedAfterMs else { return .noChange }
+        if attempt.hasSensitiveMarker { return .uncertain(.sensitiveClipboard) }
+        if changedAfter > freshnessLimitMs { return .uncertain(.stale) }
+        guard let pid = attempt.pidBefore, attempt.pidAfter == pid, attempt.atCopy.map({ $0.frontmostPID == pid }) ?? true else {
+            return .uncertain(.appChanged)
+        }
+        if !attempt.isSameFocusedElement || attempt.atCopy?.isSameFocusedElement == false || attempt.focusEvents > 0 {
+            return .uncertain(.focusChanged)
+        }
+        if attempt.rangeBefore != attempt.rangeAfter || attempt.atCopy.map({ $0.selectedRange != attempt.rangeBefore }) ?? false {
+            return .uncertain(.selectionChanged)
+        }
+        if attempt.changeCountNow != attempt.changeCountAtCopy { return .uncertain(.clipboardChangedAgain) }
+        guard let raw = attempt.copiedText else { return .noSelection }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return .noSelection }
+        if let expected = attempt.expectedLength,
+           raw.replacingOccurrences(of: "\r\n", with: "\n").utf16.count != expected {
+            return .uncertain(.lengthMismatch)
+        }
+        return .accept(text)
+    }
+}
+
+enum CopyCaptureResult: Equatable {
+    case text(String)
+    case noSelection
+    /// The clipboard did not change within the wait. A slow app can still write to it afterwards.
+    case noChange
+    case uncertain(CopyUncertainty)
+}
+
+/// Everything the capture needs from the outside world, so it can run against a private clipboard in tests.
+protocol CopyEnvironment {
+    var pasteboard: NSPasteboard { get }
+    /// Selected length reported by a text input whose range can be trusted; nil otherwise.
+    var reliableSelectionLength: Int? { get }
+    /// The app in front when the shortcut was pressed.
+    var originalPID: pid_t? { get }
+    /// False when no focused field could be read when the shortcut was pressed.
+    var hasOriginalFocus: Bool { get }
+    /// Front app, focused field and selection right now. `isSameFocusedElement` is false unless the
+    /// field is provably the one from the start, and a field that cannot be read is never "the same".
+    func target() -> TargetState
+    func postCopy() -> Bool
+    /// Starts event-driven observation of focus and front-app changes in the original app, so a swap that
+    /// starts and ends between two samples is still noticed. False when it cannot be observed: nothing may be copied.
+    func beginFocusMonitoring() -> Bool
+    /// Number of focus or front-app change events since `beginFocusMonitoring()`.
+    var focusEventCount: Int { get }
+    func endFocusMonitoring()
+    /// Runs `work` later without blocking the main run loop, so Esc and a second shortcut are handled in between.
+    func schedule(afterMilliseconds: Int, _ work: @escaping () -> Void)
+    func elapsedMilliseconds() -> Int
+}
+
+/// What `CopySession.cancel()` found on the clipboard. Glossa never writes to the clipboard to clean up: macOS does
+/// not say who wrote it, so any restore could overwrite another app's newer data. The user is told instead.
+enum CancelCleanup: Equatable {
+    /// No ⌘C had been sent.
+    case nothingToClean
+    /// ⌘C was sent and nothing has landed yet; a slow app may still write the selection later.
+    case mayStillArrive
+    /// The clipboard changed after ⌘C. It may hold the selection, another app's data, or both in turn.
+    case leftOnClipboard
+
+    var userMessage: String? {
+        switch self {
+        case .nothingToClean:
+            return nil
+        case .mayStillArrive:
+            return "Stopped. Nothing was sent. The app may still copy your selection to the clipboard later. Glossa will not remove it; clear the clipboard yourself if the text is sensitive."
+        case .leftOnClipboard:
+            return "Stopped. Nothing was sent. Your clipboard may now hold the text you selected, or something another app copied, and your selection may still arrive later. Glossa left it alone because it can't tell who wrote it; clear it yourself if the text is sensitive."
+        }
+    }
+}
+
+/// One simulated Cmd+C, run as short steps on the main run loop. `cancel()` ends it at once: no
+/// completion is called, so no provider request can follow. Cancelling cannot undo a request that was
+/// already sent. Everything that reaches the provider happens after `completion`.
+final class CopySession {
+    static let pollStepMs = 10
+    static let pollSteps = 15
+    static let settleMs = 30
+
+    private let env: CopyEnvironment
+    private var completion: ((CopyCaptureResult) -> Void)?
+    private(set) var isActive = false
+    private var startCount = 0
+    private var countAtCopy: Int?
+    private var before: TargetState?
+    private var atCopy: TargetState?
+    private var changedAfter: Int?
+    private var startedAt = 0
+    private var expectedLength: Int?
+    /// True once ⌘C was sent: from then on the clipboard may hold the selected text.
+    private(set) var copySent = false
+    private var monitoring = false
+    private var focusEventBaseline = 0
+
+    init(_ env: CopyEnvironment) { self.env = env }
+
+    /// Calls `completion` once with the result, unless `cancel()` comes first. A refusal to start
+    /// (no field, another app) is also delivered through `completion`, before any Cmd+C is sent.
+    func start(completion: @escaping (CopyCaptureResult) -> Void) {
+        guard !isActive, self.completion == nil else { return }
+        self.completion = completion
+        isActive = true
+        guard env.hasOriginalFocus else { return finish(.uncertain(.focusUnavailable)) }
+        guard env.beginFocusMonitoring() else { return finish(.uncertain(.focusMonitoringUnavailable)) }
+        monitoring = true
+        focusEventBaseline = env.focusEventCount
+        let now = env.target()
+        guard let original = env.originalPID, now.frontmostPID == original else { return finish(.uncertain(.appChanged)) }
+        guard now.isSameFocusedElement else { return finish(.uncertain(.focusChanged)) }
+
+        let pasteboard = env.pasteboard
+        startCount = pasteboard.changeCount
+        before = now
+        expectedLength = env.reliableSelectionLength.flatMap { $0 > 0 ? $0 : nil }
+        startedAt = env.elapsedMilliseconds()
+        copySent = true
+        guard env.postCopy() else { return finish(.noChange) }
+        poll(step: 0)
+    }
+
+    /// Stops without a result, so nothing is sent. The clipboard is never written: the previous contents are not
+    /// kept or restored (that could overwrite another app's newer data, or put an old secret back), and the result
+    /// says whether the selection may be on, or still arrive on, the clipboard so the user can be told.
+    @discardableResult
+    func cancel() -> CancelCleanup {
+        guard isActive else { return .nothingToClean }
+        isActive = false
+        completion = nil
+        stopMonitoring()
+        guard copySent else { return .nothingToClean }
+        return env.pasteboard.changeCount == startCount ? .mayStillArrive : .leftOnClipboard
+    }
+
+    private func stopMonitoring() {
+        guard monitoring else { return }
+        monitoring = false
+        env.endFocusMonitoring()
+    }
+
+    private func poll(step: Int) {
+        env.schedule(afterMilliseconds: Self.pollStepMs) { [self] in
+            guard isActive else { return }
+            let pasteboard = env.pasteboard
+            if pasteboard.changeCount != startCount {
+                changedAfter = env.elapsedMilliseconds() - startedAt
+                countAtCopy = pasteboard.changeCount
+                atCopy = env.target()
+                env.schedule(afterMilliseconds: Self.settleMs) { [self] in
+                    guard isActive else { return }
+                    evaluate()
+                }
+            } else if step + 1 < Self.pollSteps {
+                poll(step: step + 1)
+            } else {
+                finish(.noChange)
+            }
+        }
+    }
+
+    private func evaluate() {
+        let pasteboard = env.pasteboard
+        let sensitive = ClipboardGuard.containsSensitiveMarker(pasteboard)
+        let text = sensitive ? nil : pasteboard.string(forType: .string)
+        let after = env.target()
+        let verdict = CopyPolicy.evaluate(CopyAttempt(
+            clipboardChangedAfterMs: changedAfter,
+            changeCountAtCopy: countAtCopy ?? startCount,
+            changeCountNow: pasteboard.changeCount,
+            hasSensitiveMarker: sensitive,
+            copiedText: text,
+            pidBefore: before?.frontmostPID,
+            pidAfter: after.frontmostPID,
+            isSameFocusedElement: after.isSameFocusedElement,
+            rangeBefore: before?.selectedRange,
+            rangeAfter: after.selectedRange,
+            atCopy: atCopy,
+            focusEvents: env.focusEventCount - focusEventBaseline,
+            expectedLength: expectedLength
+        ))
+        switch verdict {
+        case .accept(let selected):
+            // The selection stays on the clipboard: restoring the old contents could overwrite someone else's data
+            finish(.text(selected))
+        case .noSelection: finish(.noSelection)
+        case .noChange: finish(.noChange)
+        case .uncertain(let reason): finish(.uncertain(reason))
+        }
+    }
+
+    private func finish(_ result: CopyCaptureResult) {
+        guard isActive, let completion else { return }
+        isActive = false
+        self.completion = nil
+        stopMonitoring()
+        completion(result)
+    }
+}
+
+/// Text shown around a shortcut capture. None of it claims who wrote the clipboard.
+enum CaptureNotice {
+    /// Added when a copy was sent but its text was not used: the clipboard may hold the selection or another app's data.
+    static let clipboardAfterRejectedCopy = "Glossa did not change your clipboard, which may hold the selected text or receive it later; clear it yourself if that text is sensitive."
+    /// `replacesClipboard` is true for polish, which copies its result over the selection when the reply arrives.
+    static func source(appName: String, replacesClipboard: Bool = false) -> String {
+        let clipboard = replacesClipboard
+            ? "polished text replaces the selection on your clipboard unless you copy something else first"
+            : "selection stays on your clipboard"
+        return "Copied with ⌘C from \(appName) · source not verified · \(clipboard)"
+    }
+
+    /// Shown when the polished result was not copied because the clipboard changed while the request ran.
+    static let resultNotCopied = "Clipboard changed while polishing, so the result was not copied. Press Copy to copy it."
+    /// Shown instead of a new capture while an earlier ⌘C may still land on the clipboard.
+    static let captureHeldBack = "Nothing was copied. An earlier copy may still land on your clipboard, so a new capture could pick up the wrong text. Press the shortcut again in a moment. A late copy can arrive after that too, so waiting does not guarantee the right text."
+    /// Headless polish: the clipboard was left alone because another app changed it during the request.
+    static let replacementSkippedClipboardChanged = "Clipboard changed while polishing, so the polished text was not copied. Check whether your text was replaced; if not, select it and polish again."
+
+    /// Where the request stands. "Started" is not "delivered": the app only knows it began the network request.
+    enum RequestState: Equatable {
+        /// Nothing left this Mac: waiting, or a check before sending failed (no key, Keychain error).
+        case notSent(failedBeforeSending: Bool)
+        /// The request was started; no reply has arrived.
+        case started(provider: String)
+        /// A reply arrived, so the provider received the text.
+        case replied(provider: String)
+        /// The request was started and then ended in an error; the text may or may not have reached the provider.
+        case failedAfterStart(provider: String)
+    }
+
+    /// A started request that has no reply yet and no error is "started"; any reply means the provider got the text.
+    static func state(sentTo provider: String?, hasReply: Bool, hasError: Bool) -> RequestState {
+        guard let provider else { return .notSent(failedBeforeSending: hasError) }
+        if hasReply { return .replied(provider: provider) }
+        return hasError ? .failedAfterStart(provider: provider) : .started(provider: provider)
+    }
+
+    static func requestLine(source: String, state: RequestState) -> String {
+        switch state {
+        case .notSent(let failed):
+            return failed ? "\(source) · Not sent" : "\(source) · Not sent yet"
+        case .started(let provider):
+            return "\(source) · Request to \(provider) started · Esc stops waiting but can't recall text already sent"
+        case .replied(let provider):
+            return "\(source) · \(provider) received the text · Esc can't recall it"
+        case .failedAfterStart(let provider):
+            return "\(source) · Request to \(provider) failed after it started · delivery unknown: the text may have reached \(provider)"
+        }
+    }
+
+    static let noChange = "Nothing was copied, so nothing was sent. If you had text selected, a late copy can still land on your clipboard at any time, and a later shortcut could mistake it for a new one. If the text is sensitive or must be exact, type or paste it below."
+
+    /// The clipboard changed after ⌘C but held no text. That change need not be our copy.
+    static let noText = "The clipboard changed but held no text, so nothing was sent. That change may not have been your copy: your selection can still arrive later. If the text is sensitive or must be exact, type or paste it below."
 }
 
 // MARK: - Clipboard handling
@@ -135,16 +467,27 @@ enum ClipboardGuard {
     static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
 
+    /// Copies every item. Marker types are kept even when a password manager declared them
+    /// without data, so `mayRestore` still sees them.
     static func snapshot(of pasteboard: NSPasteboard) -> [NSPasteboardItem] {
         (pasteboard.pasteboardItems ?? []).map { item in
             let copy = NSPasteboardItem()
             for type in item.types {
                 if let data = item.data(forType: type) {
                     copy.setData(data, forType: type)
+                } else if type == concealedType || type == transientType {
+                    copy.setData(Data(), forType: type)
                 }
             }
             return copy
         }
+    }
+
+    /// True when the live clipboard declares a concealed or transient marker, with or without data.
+    static func containsSensitiveMarker(_ pasteboard: NSPasteboard) -> Bool {
+        var types = Set(pasteboard.types ?? [])
+        for item in pasteboard.pasteboardItems ?? [] { types.formUnion(item.types) }
+        return types.contains(concealedType) || types.contains(transientType)
     }
 
     /// Marks Glossa's own protected writes, which may be put back.
@@ -181,11 +524,79 @@ enum ClipboardGuard {
         return pasteboard.changeCount
     }
 
+    /// True only when the clipboard has not changed since `changeCount` was read. A nil baseline is never unchanged.
+    /// This is a check, not a lock: another app can still write between the check and the write.
+    static func isUnchanged(_ pasteboard: NSPasteboard, since changeCount: Int?) -> Bool {
+        guard let changeCount else { return false }
+        return pasteboard.changeCount == changeCount
+    }
+
+    /// Automatic result copy: writes only if the clipboard is still as it was when the request began, so a
+    /// copy another app made meanwhile is not overwritten. Returns whether it wrote.
+    @discardableResult
+    static func writeProtectedIfUnchanged(_ text: String, to pasteboard: NSPasteboard, since changeCount: Int?) -> Bool {
+        guard isUnchanged(pasteboard, since: changeCount) else { return false }
+        writeProtected(text, to: pasteboard)
+        return true
+    }
+
     /// Restores `items` only if nothing else has written to the pasteboard since `changeCount`.
     static func restore(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard, ifChangeCountIs changeCount: Int) {
         guard pasteboard.changeCount == changeCount else { return }
         restore(items, to: pasteboard)
     }
+}
+
+// MARK: - Warning window state
+
+/// What the warning window shows. Persistent warnings (clipboard advice) are each kept until an explicit dismiss:
+/// no later message, new capture or overlay removes one. The latest passing message is shown below them.
+/// Persistent messages are fixed strings and repeats are merged, so the list stays short without a cap.
+struct WarningHUDModel {
+    static let maxHeight: CGFloat = 300
+    private(set) var advice: [String] = []
+    private(set) var passing: String?
+
+    var entries: [String] { advice + (passing.map { [$0] } ?? []) }
+    var text: String { entries.joined(separator: "\n") }
+    var isPersistent: Bool { !advice.isEmpty }
+    /// True while a persistent warning is up: the next capture or overlay must leave it in place.
+    var keepsWarning: Bool { isPersistent }
+    mutating func show(_ message: String, persistent: Bool) {
+        if persistent {
+            if advice.isEmpty { passing = nil }
+            advice.removeAll { $0 == message }
+            advice.append(message)
+        } else {
+            passing = message
+        }
+    }
+
+    mutating func hide() {
+        advice = []
+        passing = nil
+    }
+
+    /// How long a passing message stays: at least 3.5 s, longer for long text, at most 12 s.
+    static func displaySeconds(for message: String) -> Double {
+        min(max(3.5, Double(message.count) / 15), 12)
+    }
+}
+
+// MARK: - Late copy after a cancelled capture
+
+/// A ⌘C that was sent but whose text was not used (cancelled, unanswered, rejected or empty) can still land later,
+/// with no time limit: a clipboard change does not prove it was our copy. For a short window after one, a new
+/// capture is refused rather than risk taking the late text for its own. This narrows the risk; it cannot remove it.
+struct CaptureQuarantine {
+    let windowSeconds: Double
+    private var until: Double?
+
+    init(windowSeconds: Double = 3) { self.windowSeconds = windowSeconds }
+
+    mutating func recordUnresolvedCopy(at now: Double) { until = now + windowSeconds }
+    mutating func clear() { until = nil }
+    func isActive(at now: Double) -> Bool { until.map { now < $0 } ?? false }
 }
 
 // MARK: - Stream completeness
