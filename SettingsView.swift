@@ -27,6 +27,8 @@ public struct SettingsView: View {
     @State private var isTesting: Bool = false
     @State private var initialKey: String = ""
     @State private var errorMessage: String = ""
+    // Separate from errorMessage, which field and model changes erase
+    @State private var removalNotice: KeyRemovalNotice?
     @State private var currentTestTask: URLSessionDataTask?
     @State private var currentTestRequestId: UUID?
     @State private var currentTestTimeoutWorkItem: DispatchWorkItem?
@@ -267,6 +269,18 @@ public struct SettingsView: View {
                 }
             }
 
+            // Outcome of Clear Key when something was left in the Keychain
+            if let notice = removalNotice {
+                HStack(alignment: .top, spacing: 4) {
+                    Image(systemName: notice.isFailure ? "xmark.octagon.fill" : "info.circle.fill")
+                    Text(notice.message)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .foregroundColor(notice.isFailure ? .red : .orange)
+            }
+
             Divider()
 
             // English Polish Behavior Section
@@ -483,6 +497,11 @@ public struct SettingsView: View {
         if !isPerformingProgrammaticClear {
             errorMessage = ""
         }
+        // Only a newly entered key retires the notice. This runs after programmatic changes
+        // too, so it must not depend on isPerformingProgrammaticClear.
+        if !trimmed.isEmpty && trimmed != initialKey {
+            removalNotice = nil
+        }
     }
 
     /// A "Connected" result belongs to the model it was tested with.
@@ -548,6 +567,7 @@ public struct SettingsView: View {
         pendingConflictCandidates = []
         selectedConflictCandidate = nil
         errorMessage = ""
+        removalNotice = nil
         isPerformingProgrammaticClear = false
 
         selectedProvider = newProvider
@@ -588,28 +608,44 @@ public struct SettingsView: View {
         }
     }
 
+    /// Returns true when the key is gone and there is nothing the user needs to read.
     @discardableResult
     private func deleteStoredKey() -> Bool {
-        isPerformingProgrammaticClear = true
-        defer {
-            isPerformingProgrammaticClear = false
-        }
         cancelInFlightTest()
         errorMessage = ""
-        defer {
+        removalNotice = nil
+        let account = selectedProvider.keychainAccount
+        let hadKey = !initialKey.isEmpty
+        defer { onKeySaved?() }
+
+        do {
+            let emptied = try KeychainHelper.shared.deleteKey(account: account)
             enteredKey = ""
             initialKey = ""
             lastTestedKey = ""
             keyStatus = .notConfigured
             pendingConflictCandidates = []
             selectedConflictCandidate = nil
-            onKeySaved?()
-        }
-        do {
-            try KeychainHelper.shared.deleteKey(account: selectedProvider.keychainAccount)
-            return true
+            if hadKey {
+                removalNotice = KeyRemovalNotice.cleared(emptied: emptied)
+            }
+            return removalNotice == nil
         } catch {
-            errorMessage = "Failed to delete key: \(error.localizedDescription)"
+            // Show what is really stored instead of an empty field
+            loadCurrentKey()
+            let stillUsed: Bool?
+            do {
+                stillUsed = try KeychainHelper.shared.getKey(account: account) != nil
+            } catch {
+                stillUsed = nil
+            }
+            errorMessage = ""
+            removalNotice = KeyRemovalNotice.failed(
+                providerName: selectedProvider.displayName,
+                account: account,
+                stillUsed: stillUsed,
+                reason: error.localizedDescription
+            )
             return false
         }
     }
@@ -742,12 +778,19 @@ public struct SettingsView: View {
         errorMessage = ""
 
         if trimmed.isEmpty {
+            // The user has already seen what was left behind: Save just closes
+            if let notice = removalNotice, !notice.isFailure {
+                removalNotice = nil
+                isPresented = false
+                return
+            }
             if deleteStoredKey() {
                 isPresented = false
             }
             return
         }
 
+        removalNotice = nil
         do {
             try KeychainHelper.shared.saveKey(trimmed, account: selectedProvider.keychainAccount)
             initialKey = trimmed

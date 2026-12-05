@@ -30,6 +30,7 @@ struct SecurityPolicyTests {
         keychain()
         writeVerification()
         clearThenSaveKey()
+        removalNotices()
         connectionCheck()
         groqModels()
         print("\(checks - failures)/\(checks) checks passed")
@@ -302,7 +303,7 @@ struct SecurityPolicyTests {
         flags.forEach { UserDefaults.standard.removeObject(forKey: $0) }
         let helper = KeychainHelper(service: service)
         defer {
-            try? helper.deleteKey(account: account, service: service)
+            _ = try? helper.deleteKey(account: account, service: service)
             flags.forEach { UserDefaults.standard.removeObject(forKey: $0) }
         }
         do {
@@ -321,6 +322,20 @@ struct SecurityPolicyTests {
             expect(recovered == "gsk_madeUpThirdKey000000000", "saving again recovers an affected install")
         } catch {
             expect(false, "clear/save round-trip threw \(error)")
+        }
+    }
+
+    static func removalNotices() {
+        expect(KeyRemovalNotice.cleared(emptied: []) == nil, "a real deletion needs no notice")
+        let entry = KeychainEntry(service: KeychainHelper.defaultService, account: "OPENAI_API_KEY")
+        let blanked = KeyRemovalNotice.cleared(emptied: [entry])
+        expect(blanked?.isFailure == false && blanked?.message.contains("empty entry: OPENAI_API_KEY (com.glossa.macos.apikey)") == true,
+               "a blanked entry is named")
+        let cases: [(Bool?, String)] = [(true, "still uses it"), (false, "stopped using"), (nil, "Could not confirm")]
+        for (stillUsed, phrase) in cases {
+            let notice = KeyRemovalNotice.failed(providerName: "OpenAI", account: "OPENAI_API_KEY", stillUsed: stillUsed, reason: "(-1)")
+            expect(notice.isFailure && notice.message.contains(phrase) && notice.message.contains("revoke the key at OpenAI"),
+                   "failed removal says '\(phrase)'")
         }
     }
 

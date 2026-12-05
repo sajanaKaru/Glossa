@@ -42,6 +42,12 @@ public struct ConflictCandidate: Identifiable, Equatable {
     }
 }
 
+/// Identifies one Keychain item without its secret.
+public struct KeychainEntry: Equatable {
+    public let service: String
+    public let account: String
+}
+
 /// KeychainHelper provides secure storage and retrieval of AI API keys
 /// using the macOS Security.framework (kSecClassGenericPassword).
 public final class KeychainHelper {
@@ -105,7 +111,7 @@ public final class KeychainHelper {
                     kSecAttrService as String: service,
                     kSecAttrAccount as String: acc
                 ]
-                let status = SecItemDelete(query as CFDictionary)
+                let status = Self.removeItem(query)
                 if status != errSecSuccess && status != errSecItemNotFound {
                     deletionFailedStatus = status
                 }
@@ -217,7 +223,7 @@ public final class KeychainHelper {
                     kSecAttrService as String: service,
                     kSecAttrAccount as String: acc
                 ]
-                let status = SecItemDelete(query as CFDictionary)
+                let status = Self.removeItem(query)
                 if status != errSecSuccess && status != errSecItemNotFound {
                     allCleaned = false
                 }
@@ -314,7 +320,7 @@ public final class KeychainHelper {
                 kSecAttrService as String: service,
                 kSecAttrAccount as String: id
             ]
-            let status = SecItemDelete(query as CFDictionary)
+            let status = Self.removeItem(query)
             if status != errSecSuccess && status != errSecItemNotFound {
                 throw KeychainError.statusError(status)
             }
@@ -349,12 +355,23 @@ public final class KeychainHelper {
                 kSecAttrService as String: service,
                 kSecAttrAccount as String: acc
             ]
-            let status = SecItemDelete(fallbackQuery as CFDictionary)
+            let status = Self.removeItem(fallbackQuery)
             if status != errSecSuccess && status != errSecItemNotFound {
                 throw KeychainError.statusError(status)
             }
         }
         fallbackRecoveryWarning = nil
+    }
+
+    /// Deletes an item. macOS refuses (-25244, errSecInvalidOwnerEdit) when the item was created by
+    /// an earlier build of this ad-hoc signed app, but still allows overwriting it, so the secret is
+    /// replaced with a blank. `getKey` trims, so a blank reads as absent. (Empty data is ignored by
+    /// the Keychain, hence one space.)
+    static func removeItem(_ query: [String: Any]) -> OSStatus {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecInvalidOwnerEdit else { return status }
+        let blank: [String: Any] = [kSecValueData as String: Data(" ".utf8)]
+        return SecItemUpdate(query as CFDictionary, blank as CFDictionary)
     }
 
     /// Saves or updates the API key in the macOS Keychain under the specified account and service.
@@ -420,7 +437,7 @@ public final class KeychainHelper {
                         kSecAttrService as String: service,
                         kSecAttrAccount as String: acc
                     ]
-                    let fallbackStatus = SecItemDelete(fallbackQuery as CFDictionary)
+                    let fallbackStatus = Self.removeItem(fallbackQuery)
                     if fallbackStatus != errSecSuccess && fallbackStatus != errSecItemNotFound {
                         throw KeychainError.statusError(fallbackStatus)
                     }
@@ -488,7 +505,10 @@ public final class KeychainHelper {
 
     /// Deletes the stored API key from the macOS Keychain.
     /// Persists deletion intent and purges plaintext fallbacks first to ensure safety against partial Keychain deletion failure.
-    public func deleteKey(account: String = defaultAccount, service: String = defaultService) throws {
+    /// Every copy is attempted, including legacy-service ones (a survivor would be migrated back), and
+    /// the first failure is thrown afterwards. Returns the entries that remain as blanks.
+    @discardableResult
+    public func deleteKey(account: String = defaultAccount, service: String = defaultService) throws -> [KeychainEntry] {
         // 1. Immediately record deletion intent and purge plaintext fallback keys if default Groq account
         // Persisted first so partial failure of Keychain calls can never resurrect an old key on restart.
         if account == Self.defaultAccount {
@@ -499,48 +519,32 @@ public final class KeychainHelper {
             UserDefaults.standard.removeObject(forKey: "GROQ_API_KEY")
         }
 
-        // 2. Delete primary account from Keychain
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        if status != errSecSuccess && status != errSecItemNotFound {
-            throw KeychainError.statusError(status)
-        }
-
-        if service == Self.defaultService {
-            let legacyDeleteQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: Self.legacyService,
-                kSecAttrAccount as String: account
-            ]
-            _ = SecItemDelete(legacyDeleteQuery as CFDictionary)
-        }
-
-        // 3. Delete secondary fallback accounts from Keychain
-        if account == Self.defaultAccount {
-            for acc in Self.getAllFallbackAccounts() {
-                let fallbackQuery: [String: Any] = [
+        // 2. Primary account, then secondary fallback accounts, in the current and legacy services
+        let accounts = account == Self.defaultAccount ? [account] + Self.getAllFallbackAccounts() : [account]
+        let services = service == Self.defaultService ? [service, Self.legacyService] : [service]
+        var emptied: [KeychainEntry] = []
+        var firstFailure: OSStatus?
+        for acc in accounts {
+            for svc in services {
+                let query: [String: Any] = [
                     kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: service,
+                    kSecAttrService as String: svc,
                     kSecAttrAccount as String: acc
                 ]
-                let fallbackStatus = SecItemDelete(fallbackQuery as CFDictionary)
-                if fallbackStatus != errSecSuccess && fallbackStatus != errSecItemNotFound {
-                    throw KeychainError.statusError(fallbackStatus)
-                }
-
-                if service == Self.defaultService {
-                    let legacyFallbackQuery: [String: Any] = [
-                        kSecClass as String: kSecClassGenericPassword,
-                        kSecAttrService as String: Self.legacyService,
-                        kSecAttrAccount as String: acc
-                    ]
-                    _ = SecItemDelete(legacyFallbackQuery as CFDictionary)
+                let status = Self.removeItem(query)
+                if status == errSecSuccess {
+                    // Still present after a successful removal means it could only be blanked
+                    if SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess {
+                        emptied.append(KeychainEntry(service: svc, account: acc))
+                    }
+                } else if status != errSecItemNotFound {
+                    firstFailure = firstFailure ?? status
                 }
             }
         }
+        if let status = firstFailure {
+            throw KeychainError.statusError(status)
+        }
+        return emptied
     }
 }

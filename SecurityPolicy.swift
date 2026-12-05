@@ -344,6 +344,38 @@ enum ProviderErrorPresenter {
     }
 }
 
+// MARK: - Clear Key report
+
+/// What Settings must tell the user after Clear Key. `isFailure` means a key is still in the Keychain.
+struct KeyRemovalNotice: Equatable {
+    let message: String
+    let isFailure: Bool
+
+    /// `emptied`: items macOS refused to delete, now holding a blank. Nil when nothing was left behind.
+    static func cleared(emptied: [KeychainEntry]) -> KeyRemovalNotice? {
+        guard !emptied.isEmpty else { return nil }
+        let list = emptied.map { "\($0.account) (\($0.service))" }.joined(separator: ", ")
+        return KeyRemovalNotice(
+            message: "Key cleared. An earlier version of Glossa created it, so macOS kept an empty entry: \(list). You can delete it in Keychain Access.",
+            isFailure: false
+        )
+    }
+
+    /// `stillUsed` is nil when the Keychain could not be read back.
+    static func failed(providerName: String, account: String, stillUsed: Bool?, reason: String) -> KeyRemovalNotice {
+        let state: String
+        switch stillUsed {
+        case true?: state = "Key NOT removed. It is still saved and Glossa still uses it."
+        case false?: state = "Glossa stopped using the key, but it is still in the Keychain."
+        case nil: state = "Could not confirm that the key was removed."
+        }
+        return KeyRemovalNotice(
+            message: "\(state) In Keychain Access, delete \(account) (\(KeychainHelper.defaultService) or \(KeychainHelper.legacyService)), and revoke the key at \(providerName). \(reason)",
+            isFailure: true
+        )
+    }
+}
+
 // MARK: - Test Connection
 
 enum ConnectionCheckResult: Equatable {
