@@ -147,9 +147,22 @@ enum ClipboardGuard {
         }
     }
 
+    /// Marks Glossa's own protected writes, which may be put back.
+    static let ownResultType = NSPasteboard.PasteboardType("com.glossa.macos.result")
+
+    /// A password manager clears its concealed or transient entry only while the clipboard is
+    /// still the one it wrote. Writing it again would leave the secret there for good.
+    static func mayRestore(_ items: [NSPasteboardItem]) -> Bool {
+        items.allSatisfy { item in
+            item.types.contains(ownResultType)
+                || !(item.types.contains(concealedType) || item.types.contains(transientType))
+        }
+    }
+
+    /// Puts `items` back. If they may not be restored, the clipboard is left empty.
     static func restore(_ items: [NSPasteboardItem], to pasteboard: NSPasteboard) {
         pasteboard.prepareForNewContents(with: .currentHostOnly)
-        if !items.isEmpty {
+        if !items.isEmpty && mayRestore(items) {
             pasteboard.writeObjects(items)
         }
     }
@@ -163,6 +176,7 @@ enum ClipboardGuard {
         item.setString(text, forType: .string)
         item.setString("", forType: transientType)
         item.setString("", forType: concealedType)
+        item.setString("", forType: ownResultType)
         pasteboard.writeObjects([item])
         return pasteboard.changeCount
     }
@@ -210,14 +224,14 @@ struct PolishStreamAccumulator {
         }
 
         guard let data = payload.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let json = ProviderErrorPresenter.jsonObject(data) else {
             hadMalformedData = true
             return
         }
 
         if let error = json["error"] as? [String: Any] {
             providerError = ProviderError(
-                code: error["code"] as? String,
+                code: ProviderErrorPresenter.errorCode(in: error),
                 message: error["message"] as? String ?? "Unknown stream error"
             )
             return
@@ -280,8 +294,20 @@ enum ProviderErrorPresenter {
         code == "insufficient_quota" || (message?.lowercased().contains("quota") ?? false)
     }
 
+    /// Gemini wraps its error body, and sometimes a stream chunk, in an array.
+    static func jsonObject(_ data: Data) -> [String: Any]? {
+        let json = try? JSONSerialization.jsonObject(with: data)
+        return json as? [String: Any] ?? (json as? [[String: Any]])?.first
+    }
+
+    /// The code, type or status of an error object. Gemini's `code` is a number, so its
+    /// `status` is the useful one.
+    static func errorCode(in error: [String: Any]) -> String? {
+        error["code"] as? String ?? error["type"] as? String ?? error["status"] as? String
+    }
+
     static func isQuotaError(body: Data) -> Bool {
-        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+        guard let json = jsonObject(body) else { return false }
         let error = json["error"] as? [String: Any]
         let message = error?["message"] as? String ?? json["error"] as? String ?? json["message"] as? String
         return isQuotaError(code: error?["code"] as? String, message: message)
@@ -289,10 +315,8 @@ enum ProviderErrorPresenter {
 
     /// The provider's machine-readable error code or type, if it sent one.
     static func errorCode(body: Data) -> String? {
-        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
-        // Gemini wraps the error object in an array on some endpoints
-        let error = json["error"] as? [String: Any]
-        return error?["code"] as? String ?? error?["type"] as? String ?? error?["status"] as? String
+        guard let error = jsonObject(body)?["error"] as? [String: Any] else { return nil }
+        return errorCode(in: error)
     }
 
     /// True when the key may be fine but the model is gone or not allowed.
@@ -302,7 +326,24 @@ enum ProviderErrorPresenter {
         return code.contains("model")
     }
 
-    static func userMessage(provider: AIProvider, statusCode: Int?, isQuota: Bool, isModelUnavailable: Bool = false) -> String {
+    /// `reason` is the provider's error code; only a plain code is ever shown.
+    static func userMessage(provider: AIProvider, statusCode: Int?, isQuota: Bool, isModelUnavailable: Bool = false, reason: String? = nil) -> String {
+        let shown = logCode(reason)
+        let message = fixedMessage(provider: provider, statusCode: statusCode, isQuota: isQuota, isModelUnavailable: isModelUnavailable)
+        guard shown != "none", shown != statusCode.map(String.init),
+              let colon = message.range(of: ":") else { return message }
+        let head = message[..<colon.lowerBound]
+        let label = statusCode.map { "\(provider.displayName) API error (\($0), \(shown))" } ?? "\(head) (\(shown))"
+        return label + message[colon.lowerBound...]
+    }
+
+    static func timeoutMessage(provider: AIProvider, model: String) -> String {
+        "\(provider.displayName) API error: \(model) did not answer in time. Try again or choose another model in Settings."
+    }
+
+    static let lengthLimitMessage = "AI reply hit the length limit. Nothing was replaced or copied. Select less text or choose another model in Settings."
+
+    private static func fixedMessage(provider: AIProvider, statusCode: Int?, isQuota: Bool, isModelUnavailable: Bool) -> String {
         let name = provider.displayName
         if isQuota {
             let billing: String
@@ -311,7 +352,8 @@ enum ProviderErrorPresenter {
             case .gemini: billing = "aistudio.google.com"
             case .groq: billing = "console.groq.com"
             }
-            return "\(name) API error: You have exceeded your account quota. Check billing at \(billing)."
+            let advice = provider == .gemini ? " Or choose another model." : ""
+            return "\(name) API error: You have exceeded your account quota. Check billing at \(billing).\(advice)"
         }
         guard let code = statusCode else {
             return "\(name) API error: The provider could not complete the request. Try again."
@@ -411,12 +453,19 @@ enum ConnectionCheck {
                 detail: "\(model) is not available with this key. Choose another model."
             )
         }
+        let code = ProviderErrorPresenter.logCode(ProviderErrorPresenter.errorCode(body: body))
+        let detail = code == "none" ? nil : "Provider code: \(code)"
         switch statusCode {
-        case 400: return .failed(badge: "Invalid Key (400)", detail: nil)
-        case 401: return .failed(badge: "Invalid Key (401)", detail: nil)
-        case 403: return .failed(badge: "Access Forbidden (403)", detail: nil)
-        case 429: return .failed(badge: "Quota / Rate Limit (429)", detail: nil)
-        default: return .failed(badge: "Error (\(statusCode))", detail: nil)
+        case 400: return .failed(badge: "Invalid Key (400)", detail: detail)
+        case 401: return .failed(badge: "Invalid Key (401)", detail: detail)
+        case 403: return .failed(badge: "Access Forbidden (403)", detail: detail)
+        case 429:
+            if ProviderErrorPresenter.isQuotaError(body: body) {
+                let suffix = code == "none" ? "" : " (\(code))"
+                return .failed(badge: "Quota / Rate Limit (429)", detail: "Quota reached for \(model)\(suffix). Check usage or choose another model.")
+            }
+            return .failed(badge: "Quota / Rate Limit (429)", detail: detail)
+        default: return .failed(badge: "Error (\(statusCode))", detail: detail)
         }
     }
 }

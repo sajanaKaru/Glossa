@@ -1,4 +1,6 @@
-# Glossa — Real-World End-to-End Scenarios (1.2.2)
+# Glossa — Real-World End-to-End Scenarios (1.2.2 Build 9)
+
+**Any step on a real Mac, app, key or provider needs the owner's permission, asked fresh each time, through CTO.**
 
 All names and texts are made up. Use a test API key. Auto-replace is **on** unless stated.
 
@@ -28,3 +30,34 @@ Paste a `gsk_…` key under OpenAI and Gemini, and an `sk-ant-…` key under Ope
 
 ## 8. Upgrade from 1.2.1 (H1, M3, L5)
 Install 1.2.1, grant Accessibility, save keys, replace with 1.2.2. Expect the app to launch, keep the grant and keys, and polish successfully with each provider.
+
+## 9. Replace the imported Groq key (REG-06)
+Save a Groq key, press **Clear Key**, save a different `gsk_` key, reopen Settings, then polish with Groq. Expect the new key shown and used. At `03b6072` the app reported "Groq API Key not configured"; fixed from Build 6. Repeat for OpenAI and Gemini as controls.
+
+## 10. Several providers across an upgrade (SEC-04)
+With 1.2.1 save a made-up Groq, OpenAI and Gemini key. Install 1.2.2 and open it. Record every password prompt (how many, what "Always Allow" does, what "Deny" shows). Release notes must tell users to expect them.
+
+## 11. Cut-off replies from each provider (SEC-23)
+Run `./Tests/e2e/run.sh`. It covers Gemini, OpenAI and Groq shapes with clean, cut, reset, stalled, token-limit, filtered, damaged and error replies, in both popover and auto-replace modes.
+
+## 12. Password manager, then an app that hides its selection (SEC-62)
+Copy a made-up password from a password manager that marks it `org.nspasteboard.ConcealedType` / `org.nspasteboard.TransientType`. Trigger Glossa in an app that needs the copy fallback. Expect the password NOT to be written back (clipboard emptied or holding only Glossa's own kept result). Note: entries written with empty string/`Data()` are blocked cleanly; a marker only declared via `declareTypes` with no data (`nil`) is still a known Low gap.
+
+## 13. Slow or remote app (SEC-63)
+With auto-replace on, polish in a remote-desktop window or a heavily loaded Electron app while the clipboard holds `OLD CLIPBOARD`. Expect the polished text or nothing, never `OLD CLIPBOARD`.
+
+## 14. Every model in the picker (REG-07, REG-08, REG-09, REG-09b)
+Before each release run `check_models.py` (see its header) with a key for each provider (Gemini list: `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-3.8-flash`, `gemini-3.1-flash-lite`). Every offered model must pass. Confirm `gemini-3.6-flash` and `gemini-3.8-flash` send `reasoning_effort=low` and `max_tokens=4096`, and `gemini-3.8-flash` uses a `60s` timeout (`Connection timed out (60s)` in Settings; model timeout message in popover/auto-replace). Then, in the app, polish one paragraph and about 25 lines with each model and record any time-outs or length-limit messages.
+
+## 15. Clear Key after a real upgrade (SEC-04b)
+Export the current Glossa settings and note which keys exist. Quit 1.2.1, start 1.2.2, and let the owner answer each Keychain prompt. Check Accessibility still works and saved keys show. Before Clear Key, make sure the owner has the key to paste again: it is erased. Clear, read the notice, reopen Settings, check Keychain Access, save the key again, test the connection. Restore 1.2.1 and note what it can still read.
+
+## 16. Old notice after reopening (UI-02)
+After scenario 15 shows a notice, close Settings without saving (X, Cancel, or title-bar button), delete the empty entry in Keychain Access, reopen Settings. Expect no old notice or error; bringing an already-open Settings window forward preserves its current state. Automated offline check: `./Tests/e2e/run_scope.sh` (`ReopenQA` 16/16).
+
+## 17. Slow editor (REG-11)
+Auto-replace in a heavily loaded web editor. Count the copies of the polished text: exactly one, or a "couldn't confirm" message with none.
+
+## 18. Gemini JSON-array errors & status codes (REG-10)
+Trigger Gemini `400` (`INVALID_ARGUMENT`), `404` (`NOT_FOUND`), `429` (`RESOURCE_EXHAUSTED`), `503` (`UNAVAILABLE`), and an in-stream array error across polish, translate, and Test Connection. Expect `(status, CODE)` in UI messages, billing guidance on quota errors, status+code only in `[Glossa]` logs, and prose `status` values redacted. Automated offline check: `./Tests/e2e/run_scope.sh` (`ErrorCodeQA` 36/36).
+

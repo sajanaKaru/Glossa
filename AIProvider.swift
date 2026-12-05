@@ -74,8 +74,23 @@ public enum AIProvider: String, CaseIterable, Identifiable {
         case .openAI:
             return ["gpt-4o-mini", "gpt-4o"]
         case .gemini:
-            return ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-argon", "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-pro"]
+            return ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
         }
+    }
+
+    /// Gemini models that think before answering; the thinking counts against the token limit.
+    private func isThinkingGemini(_ model: String) -> Bool {
+        self == .gemini && (model == "gemini-3.6-flash" || model == "gemini-3.8-flash")
+    }
+
+    /// Token limit for a translation or polish reply.
+    public func replyTokenLimit(model: String) -> Int {
+        isThinkingGemini(model) ? 4096 : 1024
+    }
+
+    /// `gemini-3.8-flash` can take most of a minute before its first words.
+    public func requestTimeout(model: String, standard: TimeInterval) -> TimeInterval {
+        self == .gemini && model == "gemini-3.8-flash" ? max(standard, 60) : standard
     }
 
     /// Body of an OpenAI-compatible chat request, including per-model settings.
@@ -93,6 +108,9 @@ public enum AIProvider: String, CaseIterable, Identifiable {
         if self == .groq && model.hasPrefix("openai/gpt-oss") {
             body["reasoning_effort"] = "low"
             body["include_reasoning"] = false
+        }
+        if isThinkingGemini(model) {
+            body["reasoning_effort"] = "low"
         }
         return body
     }
