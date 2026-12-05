@@ -287,7 +287,22 @@ enum ProviderErrorPresenter {
         return isQuotaError(code: error?["code"] as? String, message: message)
     }
 
-    static func userMessage(provider: AIProvider, statusCode: Int?, isQuota: Bool) -> String {
+    /// The provider's machine-readable error code or type, if it sent one.
+    static func errorCode(body: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        // Gemini wraps the error object in an array on some endpoints
+        let error = json["error"] as? [String: Any]
+        return error?["code"] as? String ?? error?["type"] as? String ?? error?["status"] as? String
+    }
+
+    /// True when the key may be fine but the model is gone or not allowed.
+    static func isModelUnavailable(statusCode: Int, body: Data) -> Bool {
+        if statusCode == 404 { return true }
+        guard statusCode == 400 || statusCode == 403, let code = errorCode(body: body)?.lowercased() else { return false }
+        return code.contains("model")
+    }
+
+    static func userMessage(provider: AIProvider, statusCode: Int?, isQuota: Bool, isModelUnavailable: Bool = false) -> String {
         let name = provider.displayName
         if isQuota {
             let billing: String
@@ -300,6 +315,9 @@ enum ProviderErrorPresenter {
         }
         guard let code = statusCode else {
             return "\(name) API error: The provider could not complete the request. Try again."
+        }
+        if isModelUnavailable || code == 404 {
+            return "\(name) API error (\(code)): The selected model is not available. Choose another in Settings."
         }
         switch code {
         case 400 where provider == .gemini, 401:
@@ -315,16 +333,59 @@ enum ProviderErrorPresenter {
         }
     }
 
-    static func redactedLogDetail(_ raw: String, limit: Int = 500) -> String {
-        let patterns = [
-            "(?i)bearer\\s+\\S+",
-            "(sk-|gsk_|AIza|AQ\\.)[A-Za-z0-9_.*\\-]+"
-        ]
-        var result = raw
-        for pattern in patterns {
-            result = result.replacingOccurrences(of: pattern, with: "[redacted]", options: .regularExpression)
+    /// For the local log: only a short code, never provider prose, which can echo the
+    /// request text or part of the key.
+    static func logCode(_ code: String?) -> String {
+        guard let code, !code.isEmpty,
+              code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) else {
+            return "none"
         }
-        return String(result.prefix(limit))
+        return String(code.prefix(60))
+    }
+}
+
+// MARK: - Test Connection
+
+enum ConnectionCheckResult: Equatable {
+    case ok
+    /// `badge` is the short status; `detail` optionally explains it.
+    case failed(badge: String, detail: String?)
+}
+
+/// Test Connection sends a tiny chat request, so a working key with a dead model is caught.
+enum ConnectionCheck {
+    static func request(provider: AIProvider, model: String, key: String) -> URLRequest {
+        var request = URLRequest(url: provider.chatEndpoint)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body = provider.chatBody(model: model, prompt: "Reply with OK.", maxTokens: 16, stream: false)
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    static func evaluate(model: String, statusCode: Int, body: Data) -> ConnectionCheckResult {
+        if statusCode == 200 {
+            // The text may be empty at this token limit; a choice shows the model answered
+            let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+            if let choices = json?["choices"] as? [Any], !choices.isEmpty {
+                return .ok
+            }
+            return .failed(badge: "Model did not respond", detail: "\(model) returned no answer. Try another model.")
+        }
+        if ProviderErrorPresenter.isModelUnavailable(statusCode: statusCode, body: body) {
+            return .failed(
+                badge: "Model unavailable (\(statusCode))",
+                detail: "\(model) is not available with this key. Choose another model."
+            )
+        }
+        switch statusCode {
+        case 400: return .failed(badge: "Invalid Key (400)", detail: nil)
+        case 401: return .failed(badge: "Invalid Key (401)", detail: nil)
+        case 403: return .failed(badge: "Access Forbidden (403)", detail: nil)
+        case 429: return .failed(badge: "Quota / Rate Limit (429)", detail: nil)
+        default: return .failed(badge: "Error (\(statusCode))", detail: nil)
+        }
     }
 }
 

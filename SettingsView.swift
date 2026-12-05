@@ -11,7 +11,7 @@ public enum KeyConnectionStatus: Equatable {
 
 public struct SettingsView: View {
     private static let validationSession = URLSession(
-        configuration: ProviderNetworking.makeConfiguration(timeout: 3.0),
+        configuration: ProviderNetworking.makeConfiguration(timeout: 15.0),
         delegate: SameOriginRedirectDelegate(),
         delegateQueue: nil
     )
@@ -444,6 +444,7 @@ public struct SettingsView: View {
         }
         .onChange(of: selectedModel) { _, newModel in
             selectedProvider.selectedModel = newModel
+            handleModelChanged()
             onKeySaved?()
         }
     }
@@ -482,6 +483,14 @@ public struct SettingsView: View {
         if !isPerformingProgrammaticClear {
             errorMessage = ""
         }
+    }
+
+    /// A "Connected" result belongs to the model it was tested with.
+    private func handleModelChanged() {
+        cancelInFlightTest()
+        lastTestedKey = ""
+        errorMessage = ""
+        keyStatus = enteredKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .notConfigured : .unverified
     }
 
     private func loadCurrentKey() {
@@ -628,13 +637,10 @@ public struct SettingsView: View {
         let targetKey = trimmed
         let targetProvider = selectedProvider
 
-        let url = targetProvider.validationEndpoint
+        let targetModel = selectedModel
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(targetKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 3.0
+        var request = ConnectionCheck.request(provider: targetProvider, model: targetModel, key: targetKey)
+        request.timeoutInterval = 15.0
 
         let timeoutWorkItem = DispatchWorkItem { [targetKey, targetProvider] in
             guard self.currentTestRequestId == requestId else {
@@ -654,12 +660,12 @@ public struct SettingsView: View {
                 return
             }
 
-            self.keyStatus = .invalid("Connection timed out (3s)")
+            self.keyStatus = .invalid("Connection timed out (15s)")
         }
         self.currentTestTimeoutWorkItem = timeoutWorkItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: timeoutWorkItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: timeoutWorkItem)
 
-        let task = Self.validationSession.dataTask(with: request) { _, response, error in
+        let task = Self.validationSession.dataTask(with: request) { data, response, error in
             DispatchQueue.main.async {
                 // Generation ID validation to prevent stale callbacks and race conditions
                 guard self.currentTestRequestId == requestId else {
@@ -685,7 +691,7 @@ public struct SettingsView: View {
                     if nsErr.code == NSURLErrorCancelled {
                         return
                     } else if nsErr.code == NSURLErrorTimedOut {
-                        self.keyStatus = .invalid("Connection timed out (3s)")
+                        self.keyStatus = .invalid("Connection timed out (15s)")
                     } else {
                         self.keyStatus = .invalid("Network error")
                     }
@@ -697,19 +703,13 @@ public struct SettingsView: View {
                     return
                 }
 
-                if httpResponse.statusCode == 200 {
+                switch ConnectionCheck.evaluate(model: targetModel, statusCode: httpResponse.statusCode, body: data ?? Data()) {
+                case .ok:
                     self.keyStatus = .connected
                     self.lastTestedKey = targetKey
-                } else if httpResponse.statusCode == 400 {
-                    self.keyStatus = .invalid("Invalid Key (400)")
-                } else if httpResponse.statusCode == 401 {
-                    self.keyStatus = .invalid("Invalid Key (401)")
-                } else if httpResponse.statusCode == 403 {
-                    self.keyStatus = .invalid("Access Forbidden (403)")
-                } else if httpResponse.statusCode == 429 {
-                    self.keyStatus = .invalid("Quota / Rate Limit (429)")
-                } else {
-                    self.keyStatus = .invalid("Error (\(httpResponse.statusCode))")
+                case .failed(let badge, let detail):
+                    self.keyStatus = .invalid(badge)
+                    self.errorMessage = detail ?? ""
                 }
             }
         }

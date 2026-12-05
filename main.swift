@@ -1195,15 +1195,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body: [String: Any] = [
-            "model": model,
-            "messages": [
-                ["role": "user", "content": prompt]
-            ],
-            "temperature": 0.2,
-            "max_tokens": 1024,
-            "stream": true
-        ]
+        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: 1024, stream: true)
 
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -1274,15 +1266,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body: [String: Any] = [
-            "model": model,
-            "messages": [
-                ["role": "user", "content": prompt]
-            ],
-            "temperature": 0.2,
-            "max_tokens": 1024,
-            "stream": true
-        ]
+        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: 1024, stream: true)
 
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -1373,15 +1357,7 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let body: [String: Any] = [
-            "model": model,
-            "messages": [
-                ["role": "user", "content": prompt]
-            ],
-            "temperature": 0.2,
-            "max_tokens": 1024,
-            "stream": true
-        ]
+        let body = provider.chatBody(model: model, prompt: prompt, maxTokens: 1024, stream: true)
 
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -1528,21 +1504,20 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         completionHandler(.allow)
     }
 
-    /// Logs the provider's own error text locally and returns a fixed message for the UI.
+    /// Logs status and error code only, and returns a fixed message for the UI.
     private func presentableError(from body: Data, provider: AIProvider, statusCode: Int) -> String {
-        if !body.isEmpty {
-            let detail = ProviderErrorPresenter.redactedLogDetail(String(decoding: body.prefix(4096), as: UTF8.self))
-            NSLog("[Glossa] %@ error %d: %@", provider.displayName, statusCode, detail)
-        }
+        NSLog("[Glossa] %@ error %d, code %@", provider.displayName, statusCode,
+              ProviderErrorPresenter.logCode(ProviderErrorPresenter.errorCode(body: body)))
         return ProviderErrorPresenter.userMessage(
             provider: provider,
             statusCode: statusCode,
-            isQuota: ProviderErrorPresenter.isQuotaError(body: body)
+            isQuota: ProviderErrorPresenter.isQuotaError(body: body),
+            isModelUnavailable: ProviderErrorPresenter.isModelUnavailable(statusCode: statusCode, body: body)
         )
     }
 
     private func presentableStreamError(code: String?, message: String, provider: AIProvider) -> String {
-        NSLog("[Glossa] %@ stream error: %@", provider.displayName, ProviderErrorPresenter.redactedLogDetail(message))
+        NSLog("[Glossa] %@ stream error, code %@", provider.displayName, ProviderErrorPresenter.logCode(code))
         return ProviderErrorPresenter.userMessage(
             provider: provider,
             statusCode: nil,

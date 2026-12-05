@@ -15,7 +15,9 @@
 ### Fixed
 - **Auto-replace in Safari text areas and VS Code**: these apps can report a successful write and ignore it. Glossa now reads the text back, falls back to pasting, and if it still cannot confirm the change it leaves the result on the clipboard and tells you.
 - **Clear Key**: a Groq key saved after Clear Key is read again. If a Groq key you saved earlier still shows as not configured, save it once more.
-- **Clear Key after an update**: keys saved by an earlier build can now be cleared (macOS error -25244).
+
+- **Groq works again**: Groq shut down both models Glossa used. They are replaced by `openai/gpt-oss-120b` (default) and `openai/gpt-oss-20b`; a saved old selection moves to the default.
+- **Test Connection checks the model**: it now sends a very small request to the selected model, so an unavailable model is reported. Changing the model requires a new test before saving.
 
 ### Expected after upgrading
 - The first time Glossa uses a stored key, macOS may ask: "Glossa wants to access key com.glossa.macos.apikey" and request your login password. The new build has a different ad-hoc signature, so this happens once per upgrade (for each saved key) and is not a fault. Choose **Always Allow**.

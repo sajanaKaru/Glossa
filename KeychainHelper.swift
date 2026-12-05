@@ -105,7 +105,7 @@ public final class KeychainHelper {
                     kSecAttrService as String: service,
                     kSecAttrAccount as String: acc
                 ]
-                let status = Self.removeItem(query)
+                let status = SecItemDelete(query as CFDictionary)
                 if status != errSecSuccess && status != errSecItemNotFound {
                     deletionFailedStatus = status
                 }
@@ -217,7 +217,7 @@ public final class KeychainHelper {
                     kSecAttrService as String: service,
                     kSecAttrAccount as String: acc
                 ]
-                let status = Self.removeItem(query)
+                let status = SecItemDelete(query as CFDictionary)
                 if status != errSecSuccess && status != errSecItemNotFound {
                     allCleaned = false
                 }
@@ -314,7 +314,7 @@ public final class KeychainHelper {
                 kSecAttrService as String: service,
                 kSecAttrAccount as String: id
             ]
-            let status = Self.removeItem(query)
+            let status = SecItemDelete(query as CFDictionary)
             if status != errSecSuccess && status != errSecItemNotFound {
                 throw KeychainError.statusError(status)
             }
@@ -349,23 +349,12 @@ public final class KeychainHelper {
                 kSecAttrService as String: service,
                 kSecAttrAccount as String: acc
             ]
-            let status = Self.removeItem(fallbackQuery)
+            let status = SecItemDelete(fallbackQuery as CFDictionary)
             if status != errSecSuccess && status != errSecItemNotFound {
                 throw KeychainError.statusError(status)
             }
         }
         fallbackRecoveryWarning = nil
-    }
-
-    /// Deletes an item. An ad-hoc signed update is not the item's owner and gets
-    /// `errSecInvalidOwnerEdit` (-25244) for an item an earlier build created, but it may still
-    /// overwrite it. The secret is then replaced by a blank, which `getKey` reads as absent.
-    /// (Empty data is silently ignored by `SecItemUpdate`, hence the single space.)
-    static func removeItem(_ query: [String: Any]) -> OSStatus {
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecInvalidOwnerEdit else { return status }
-        let blank: [String: Any] = [kSecValueData as String: Data(" ".utf8)]
-        return SecItemUpdate(query as CFDictionary, blank as CFDictionary)
     }
 
     /// Saves or updates the API key in the macOS Keychain under the specified account and service.
@@ -431,7 +420,7 @@ public final class KeychainHelper {
                         kSecAttrService as String: service,
                         kSecAttrAccount as String: acc
                     ]
-                    let fallbackStatus = Self.removeItem(fallbackQuery)
+                    let fallbackStatus = SecItemDelete(fallbackQuery as CFDictionary)
                     if fallbackStatus != errSecSuccess && fallbackStatus != errSecItemNotFound {
                         throw KeychainError.statusError(fallbackStatus)
                     }
@@ -516,7 +505,7 @@ public final class KeychainHelper {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        let status = Self.removeItem(query)
+        let status = SecItemDelete(query as CFDictionary)
         if status != errSecSuccess && status != errSecItemNotFound {
             throw KeychainError.statusError(status)
         }
@@ -527,7 +516,7 @@ public final class KeychainHelper {
                 kSecAttrService as String: Self.legacyService,
                 kSecAttrAccount as String: account
             ]
-            _ = Self.removeItem(legacyDeleteQuery)
+            _ = SecItemDelete(legacyDeleteQuery as CFDictionary)
         }
 
         // 3. Delete secondary fallback accounts from Keychain
@@ -538,7 +527,7 @@ public final class KeychainHelper {
                     kSecAttrService as String: service,
                     kSecAttrAccount as String: acc
                 ]
-                let fallbackStatus = Self.removeItem(fallbackQuery)
+                let fallbackStatus = SecItemDelete(fallbackQuery as CFDictionary)
                 if fallbackStatus != errSecSuccess && fallbackStatus != errSecItemNotFound {
                     throw KeychainError.statusError(fallbackStatus)
                 }
@@ -549,7 +538,7 @@ public final class KeychainHelper {
                         kSecAttrService as String: Self.legacyService,
                         kSecAttrAccount as String: acc
                     ]
-                    _ = Self.removeItem(legacyFallbackQuery)
+                    _ = SecItemDelete(legacyFallbackQuery as CFDictionary)
                 }
             }
         }

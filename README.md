@@ -66,7 +66,7 @@ No browser tabs. No subscription fees. No data harvesting. Your API keys are kep
 
 - 🔐 **Multi-Provider AI with Keychain Isolation**
   Seamlessly choose between:
-  - **Groq** (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant` — ultra-fast sub-second latency)
+  - **Groq** (`openai/gpt-oss-120b`, `openai/gpt-oss-20b` — ultra-fast responses)
   - **OpenAI** (`gpt-4o-mini`, `gpt-4o`)
   - **Google Gemini** (`gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-argon`, `gemini-2.0-flash`, `gemini-2.0-flash-lite`, `gemini-1.5-flash`, `gemini-1.5-pro`)<br />
   All credentials are saved securely in your macOS Keychain (`kSecClassGenericPassword`).

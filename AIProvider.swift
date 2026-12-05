@@ -59,7 +59,7 @@ public enum AIProvider: String, CaseIterable, Identifiable {
     public var defaultModel: String {
         switch self {
         case .groq:
-            return "llama-3.3-70b-versatile"
+            return "openai/gpt-oss-120b"
         case .openAI:
             return "gpt-4o-mini"
         case .gemini:
@@ -70,12 +70,31 @@ public enum AIProvider: String, CaseIterable, Identifiable {
     public var models: [String] {
         switch self {
         case .groq:
-            return ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+            return ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
         case .openAI:
             return ["gpt-4o-mini", "gpt-4o"]
         case .gemini:
             return ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-argon", "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-pro"]
         }
+    }
+
+    /// Body of an OpenAI-compatible chat request, including per-model settings.
+    public func chatBody(model: String, prompt: String, maxTokens: Int, stream: Bool) -> [String: Any] {
+        var body: [String: Any] = [
+            "model": model,
+            "messages": [
+                ["role": "user", "content": prompt]
+            ],
+            "temperature": 0.2,
+            "max_tokens": maxTokens,
+            "stream": stream
+        ]
+        // gpt-oss reasons before answering and those tokens count against max_tokens
+        if self == .groq && model.hasPrefix("openai/gpt-oss") {
+            body["reasoning_effort"] = "low"
+            body["include_reasoning"] = false
+        }
+        return body
     }
 
     public var consoleUrl: URL {

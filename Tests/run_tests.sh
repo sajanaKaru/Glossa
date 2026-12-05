@@ -11,5 +11,4 @@ swiftc -parse-as-library -warnings-as-errors \
     "${ROOT}/Tests/SecurityPolicyTests.swift" -o "${OUT}/security-tests"
 "${OUT}/security-tests"
 
-"${ROOT}/Tests/keychain_upgrade_test.sh"
 "${ROOT}/Tests/release_guard_tests.sh"

@@ -30,6 +30,8 @@ struct SecurityPolicyTests {
         keychain()
         writeVerification()
         clearThenSaveKey()
+        connectionCheck()
+        groqModels()
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -192,10 +194,11 @@ struct SecurityPolicyTests {
         expect(ProviderErrorPresenter.userMessage(provider: .gemini, statusCode: 429, isQuota: true).contains("aistudio.google.com"), "quota message points to billing")
         expect(!ProviderErrorPresenter.userMessage(provider: .groq, statusCode: nil, isQuota: false).contains("("), "stream error has no status code")
 
-        let logged = ProviderErrorPresenter.redactedLogDetail(
-            "Bearer abc.def key sk-proj-ab12****wxyz, gsk_FAKE123456, AIzaFAKE-987_x, AQ.FakeToken.42 " + String(repeating: "x", count: 2000))
-        expect(!logged.contains("abc.def") && !logged.contains("wxyz") && !logged.contains("FAKE") && !logged.contains("FakeToken"), "keys redacted in log")
-        expect(logged.count <= 500, "log detail truncated")
+        // N3: only a code reaches the log, never provider prose
+        expect(ProviderErrorPresenter.errorCode(body: body) == "invalid_api_key", "error code extracted")
+        expect(ProviderErrorPresenter.logCode("invalid_api_key") == "invalid_api_key", "code is logged")
+        expect(ProviderErrorPresenter.logCode("Incorrect key sk-proj-ab12: please review the PR") == "none", "prose is not logged")
+        expect(ProviderErrorPresenter.logCode(nil) == "none", "missing code")
     }
 
     // MARK: - L4
@@ -318,6 +321,47 @@ struct SecurityPolicyTests {
             expect(recovered == "gsk_madeUpThirdKey000000000", "saving again recovers an affected install")
         } catch {
             expect(false, "clear/save round-trip threw \(error)")
+        }
+    }
+
+    // MARK: - Groq models and Test Connection
+
+    static func connectionCheck() {
+        func check(_ status: Int, _ json: String) -> ConnectionCheckResult {
+            ConnectionCheck.evaluate(model: "openai/gpt-oss-120b", statusCode: status, body: Data(json.utf8))
+        }
+        func badge(_ result: ConnectionCheckResult) -> String {
+            if case .failed(let badge, _) = result { return badge }
+            return "ok"
+        }
+        expect(check(200, "{\"choices\":[{\"message\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}") == .ok, "answer cut at the tiny limit still counts")
+        expect(badge(check(200, "{\"data\":[{\"id\":\"openai/gpt-oss-120b\"}]}")) == "Model did not respond", "a model list is not an answer")
+        expect(badge(check(404, "{\"error\":{\"code\":\"model_not_found\"}}")) == "Model unavailable (404)", "dead model is named")
+        expect(badge(check(400, "{\"error\":{\"code\":\"model_decommissioned\"}}")) == "Model unavailable (400)", "decommissioned model")
+        expect(badge(check(403, "{\"error\":{\"code\":\"model_permission_blocked_project\"}}")) == "Model unavailable (403)", "blocked model")
+        expect(badge(check(400, "{\"error\":{\"message\":\"API key not valid\",\"status\":\"INVALID_ARGUMENT\"}}")) == "Invalid Key (400)", "bad key stays a key error")
+        expect(badge(check(401, "{}")) == "Invalid Key (401)", "401")
+        expect(badge(check(429, "{}")) == "Quota / Rate Limit (429)", "429")
+
+        for provider in AIProvider.allCases {
+            let request = ConnectionCheck.request(provider: provider, model: provider.defaultModel, key: "made-up")
+            let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            expect(request.url == provider.chatEndpoint && request.httpMethod == "POST", "\(provider.displayName) test calls the chat endpoint")
+            expect(body?["model"] as? String == provider.defaultModel, "\(provider.displayName) test uses the selected model")
+        }
+        expect(ProviderErrorPresenter.userMessage(provider: .groq, statusCode: 404, isQuota: false).contains("model is not available"), "404 during use names the model")
+    }
+
+    static func groqModels() {
+        expect(AIProvider.groq.models == ["openai/gpt-oss-120b", "openai/gpt-oss-20b"], "current Groq models")
+        expect(!AIProvider.groq.models.contains { $0.hasPrefix("llama-3") }, "retired models are gone")
+        for model in AIProvider.groq.models {
+            let body = AIProvider.groq.chatBody(model: model, prompt: "x", maxTokens: 1024, stream: true)
+            expect(body["reasoning_effort"] as? String == "low" && body["include_reasoning"] as? Bool == false, "\(model) keeps reasoning short")
+        }
+        for provider in [AIProvider.openAI, .gemini] {
+            let body = provider.chatBody(model: provider.defaultModel, prompt: "x", maxTokens: 1024, stream: true)
+            expect(body["reasoning_effort"] == nil && body["include_reasoning"] == nil, "\(provider.displayName) body unchanged")
         }
     }
 }
