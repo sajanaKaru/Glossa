@@ -26,7 +26,10 @@ if private:
         s = f.read_text()
         s = s.replace("NSPasteboard.general", "QAConfig.board").replace("to: .general", "to: QAConfig.board")
         f.write_text(s)
-(out / "QAConfig.swift").write_text('''import AppKit
+(out / "QAConfig.swift").write_text('''#if !GLOSSA_NO_SYSTEM_KEYCHAIN
+#error("Build the e2e harness with -D GLOSSA_NO_SYSTEM_KEYCHAIN; without it KeychainHelper would use the login Keychain")
+#endif
+import AppKit
 enum QAConfig {
     static var endpoint: URL? = ProcessInfo.processInfo.environment["QA_ENDPOINT"].flatMap(URL.init(string:))
     static let board = ''' + ('NSPasteboard(name: NSPasteboard.Name("com.glossa.qa.board"))' if private else 'NSPasteboard.general') + '''

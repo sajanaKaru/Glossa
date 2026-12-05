@@ -1,3 +1,6 @@
+#if !GLOSSA_NO_SYSTEM_KEYCHAIN
+#error("Build the e2e harness with -D GLOSSA_NO_SYSTEM_KEYCHAIN (Tests/e2e scripts do); without it KeychainHelper would use the login Keychain")
+#endif
 import AppKit
 
 // Shortcut capture end to end without a click, against a private pasteboard and the local fake provider.
@@ -9,6 +12,12 @@ final class CaptureEnv: CopyEnvironment {
     var reliableSelectionLength: Int?
     var originalPID: pid_t? = 4101
     var hasOriginalFocus = true
+    var monitoringAvailable = true
+    private(set) var monitoringActive = false
+    private(set) var focusEventCount = 0
+    func focusEvent() { if monitoringActive { focusEventCount += 1 } }
+    func beginFocusMonitoring() -> Bool { monitoringActive = monitoringAvailable; return monitoringAvailable }
+    func endFocusMonitoring() { monitoringActive = false }
     var state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: nil)
     var posted = 0
     var copyAfterMs: Int?
@@ -90,7 +99,8 @@ struct CaptureQA {
             settle(r.vm)
             check(!r.vm.outputText.isEmpty && r.vm.errorMessage.isEmpty, "translate produced output")
             check(r.env.pasteboard.string(forType: .string) == "old clipboard" && r.env.pasteboard.data(forType: .rtf) != nil, "clipboard restored after translate")
-            check(r.vm.requestLifecycleNote.contains("Sent to") && r.vm.requestLifecycleNote.contains("source not verified"), "banner says sent after the request started")
+            check(r.vm.requestLifecycleNote.contains("received the text") && r.vm.requestLifecycleNote.contains("source not verified") && !r.vm.requestLifecycleNote.contains("Sent to"), "banner says received once a reply came: \(r.vm.requestLifecycleNote)")
+            check(!r.env.monitoringActive, "focus monitoring is off after the capture")
             check(r.presenter.panels == 1, "panel shown once")
             r.finish()
         }
@@ -149,6 +159,23 @@ struct CaptureQA {
                 env.afterCopyKey = (45, { env.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: nil) })
             }
         }
+        // the swap starts and ends inside one main-thread step, so no 10 ms sample can see it; only the focus events do
+        for mode in [ActionTriggerMode.translate, .rewrite] {
+            blocked("focus-swap-between-polls-\(mode)", mode: mode, check: warns(.focusChanged)) { env in
+                env.copyAfterMs = 20
+                env.copy = {
+                    env.state = TargetState(frontmostPID: 4101, isSameFocusedElement: false, selectedText: nil, selectedRange: nil)
+                    env.focusEvent()
+                    env.put("text from another field")
+                    env.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: nil)
+                    env.focusEvent()
+                }
+            }
+            blocked("focus-unobservable-\(mode)", mode: mode, check: { $0.outcome == .manualInput(notice: CopyUncertainty.focusMonitoringUnavailable.userMessage) && $0.env.posted == 0 }) { env in
+                env.monitoringAvailable = false
+                env.appCopies("never copied")
+            }
+        }
         blocked("selection-change", check: warns(.selectionChanged)) { env in
             env.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 0, length: 8))
             env.appCopies("selected")
@@ -178,11 +205,13 @@ struct CaptureQA {
             env.appCopies("never copied")
         }
 
-        // Esc, a second shortcut press or a click while Glossa waits: the main loop is free, and nothing is sent
-        func cancelled(_ name: String, atMs: Int, copyAt: Int, whenIdle: Bool = false) {
+        // Esc, a second shortcut press or a click while Glossa waits: the main loop is free, and nothing is sent.
+        // `clipboard` is what the general clipboard must hold afterwards; `warns` says whether the cancel must warn.
+        func cancelled(_ name: String, atMs: Int, copyAt: Int, clipboard: String, warns: Bool, setup: (CaptureEnv) -> Void = { _ in }) {
             let r = Run()
             r.env.put("earlier clipboard")
             r.env.appCopies("selected text", at: copyAt)
+            setup(r.env)
             r.begin(.translate, tag: "cap-none-cancel-\(name)")
             check(r.controller.isCapturing, "\(name): capture is waiting")
             var cancelResult: Bool?
@@ -190,14 +219,35 @@ struct CaptureQA {
             wait { cancelResult != nil }
             check(cancelResult == true, "\(name): the cancel was handled while waiting")
             spin(0.5)
-            check(r.outcome == nil && r.presenter.panels == 0 && r.presenter.manual == 0 && r.presenter.warnings.isEmpty, "\(name): no outcome after cancel")
+            check(r.outcome == nil && r.presenter.panels == 0 && r.presenter.manual == 0, "\(name): no outcome after cancel")
+            check(r.presenter.warnings.isEmpty != warns, "\(name): warning shown = \(warns), got \(r.presenter.warnings)")
+            check(r.env.pasteboard.string(forType: .string) == clipboard, "\(name): clipboard holds \(clipboard), got \(String(describing: r.env.pasteboard.string(forType: .string)))")
             check(!r.vm.isLoading && !r.vm.isPolishing && r.vm.requestSentTo == nil && r.vm.inputText.isEmpty, "\(name): no request after cancel")
-            check(!r.controller.isCapturing, "\(name): capture ended")
+            check(!r.controller.isCapturing && !r.env.monitoringActive, "\(name): capture ended and monitoring is off")
             r.vm.cleanup()
         }
-        cancelled("polling", atMs: 5, copyAt: 400)
-        cancelled("settling", atMs: 35, copyAt: 20)
-        cancelled("before-copy-lands", atMs: 12, copyAt: 25)
+        // the copy had not landed at cancel time: Glossa cannot undo a write that comes later, so it leaves the clipboard
+        // alone and warns; the app's late copy then does land, which is exactly the residual the warning names
+        cancelled("polling", atMs: 5, copyAt: 400, clipboard: "selected text", warns: true)
+        cancelled("before-copy-lands", atMs: 12, copyAt: 25, clipboard: "selected text", warns: true)
+        // a poll saw the copy: the previous clipboard is restored
+        cancelled("settling", atMs: 35, copyAt: 20, clipboard: "earlier clipboard", warns: false)
+        // the copy landed before the first poll: exactly one change since ⌘C, restored
+        cancelled("before-first-poll", atMs: 5, copyAt: 1, clipboard: "earlier clipboard", warns: false)
+        // two writes before the first poll: ownership unknown, the newer writer is kept and the user is warned
+        cancelled("two-writers-before-poll", atMs: 6, copyAt: 1, clipboard: "someone else", warns: true) { env in
+            env.afterCopyKey = (3, { env.put("someone else") })
+        }
+        // a protected item before the first poll is never overwritten
+        cancelled("protected-before-poll", atMs: 5, copyAt: 1, clipboard: "hunter2-test-secret", warns: true) { env in
+            env.copy = {
+                env.pasteboard.clearContents()
+                let item = NSPasteboardItem()
+                item.setString("hunter2-test-secret", forType: .string)
+                env.pasteboard.writeObjects([item])
+                env.pasteboard.addTypes([ClipboardGuard.concealedType], owner: nil)
+            }
+        }
         do {
             let r = Run()
             r.env.put("earlier clipboard")
@@ -219,7 +269,21 @@ struct CaptureQA {
             spin(0.3)
             QAConfig.noKey = false
             check(r.vm.requestSentTo == nil && !r.vm.errorMessage.isEmpty, "missing key: no request started")
-            check(r.vm.requestLifecycleNote.contains("Not sent") && !r.vm.requestLifecycleNote.contains("Sent to"), "missing key: banner says not sent")
+            check(r.vm.requestLifecycleNote.contains("Not sent") && !r.vm.requestLifecycleNote.contains("started") && !r.vm.requestLifecycleNote.contains("delivery unknown"), "missing key: banner says not sent: \(r.vm.requestLifecycleNote)")
+            r.finish()
+        }
+        // The request starts and the network fails at once: delivery is unknown, and the banner must not say "Not sent"
+        do {
+            let r = Run()
+            r.env.appCopies("Refused at once")
+            AIProvider.current = .gemini
+            QAConfig.endpoint = URL(string: "http://127.0.0.1:1/refused")
+            r.controller.beginCopy(env: r.env, mode: .translate, appName: "Test", anchor: .zero, isTrusted: true)
+            wait { r.outcome != nil }
+            settle(r.vm)
+            let note = r.vm.requestLifecycleNote
+            check(r.vm.requestSentTo != nil && !r.vm.errorMessage.isEmpty, "network failure: request had started and failed")
+            check(note.contains("delivery unknown") && !note.contains("Not sent") && !note.contains("received"), "network failure: banner says delivery unknown: \(note)")
             r.finish()
         }
 

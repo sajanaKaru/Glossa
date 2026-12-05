@@ -588,6 +588,12 @@ struct SecurityPolicyTests {
         var reliableSelectionLength: Int?
         var originalPID: pid_t? = 4101
         var hasOriginalFocus = true
+        var monitoringAvailable = true
+        private(set) var monitoringActive = false
+        private(set) var focusEventCount = 0
+        func focusEvent() { if monitoringActive { focusEventCount += 1 } }
+        func beginFocusMonitoring() -> Bool { monitoringActive = monitoringAvailable; return monitoringAvailable }
+        func endFocusMonitoring() { monitoringActive = false }
         var state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: nil)
         var clock = 0
         var posted = 0
@@ -765,6 +771,93 @@ struct SecurityPolicyTests {
         reselect.events[40] = { reselect.state = TargetState(frontmostPID: 4101, isSameFocusedElement: true, selectedText: nil, selectedRange: NSRange(location: 0, length: 13)) }
         expect(driveCapture(reselect) == .uncertain(.selectionChanged), "a different selection at copy time is rejected even if it comes back")
 
+        // The swap starts and ends entirely between two 10 ms samples: every sample looks right, only the
+        // system's focus events give it away. Same capture for translate and polish (they share it).
+        for mode in ["translate", "polish"] {
+            let between = FakeCopyEnvironment()
+            between.put("before"); between.appCopies("Text from the OTHER field", at: 13)
+            between.events[12] = { between.state = moved(sameField: false); between.focusEvent() }
+            between.events[14] = { between.state = moved(); between.focusEvent() }
+            let result = driveCapture(between)
+            expect(result == .uncertain(.focusChanged), "\(mode): a focus swap wholly between samples is rejected through the focus events")
+            expect(between.pasteboard.string(forType: .string) == "Text from the OTHER field", "\(mode): the rejected text is not sent or silently restored over")
+        }
+        let appBetween = FakeCopyEnvironment()
+        appBetween.put("before"); appBetween.appCopies("Text from another app", at: 13)
+        appBetween.events[12] = { appBetween.state = moved(5220); appBetween.focusEvent() }
+        appBetween.events[14] = { appBetween.state = moved(); appBetween.focusEvent() }
+        expect(driveCapture(appBetween) == .uncertain(.focusChanged), "an app swap wholly between samples is rejected through the activation events")
+        let quiet = FakeCopyEnvironment()
+        quiet.put("before"); quiet.appCopies("Selected text")
+        expect(driveCapture(quiet) == .text("Selected text") && !quiet.monitoringActive, "no events: accepted, and the monitoring is switched off again")
+        // Residual, stated on purpose: a swap that raises no event and is gone before the next sample cannot be seen
+        let silent = FakeCopyEnvironment()
+        silent.put("before"); silent.appCopies("Text from the OTHER field", at: 13)
+        silent.events[12] = { silent.state = moved(sameField: false) }
+        silent.events[14] = { silent.state = moved() }
+        expect(driveCapture(silent) == .text("Text from the OTHER field"), "RESIDUAL: a swap with no event and no overlapping sample is not detected")
+
+        // An app whose focus cannot be observed: fail closed before any Cmd+C
+        let blind = FakeCopyEnvironment()
+        blind.put("before"); blind.appCopies("x"); blind.monitoringAvailable = false
+        expect(driveCapture(blind) == .uncertain(.focusMonitoringUnavailable) && blind.posted == 0 && blind.pasteboard.string(forType: .string) == "before",
+               "focus monitoring unavailable: nothing is copied")
+        expect(CopyUncertainty.focusMonitoringUnavailable.userMessage.contains("Nothing was sent"), "and the message says nothing was sent")
+
+        // Cancelling in the instant the copy has landed but no poll saw it
+        let early = FakeCopyEnvironment()
+        early.put("before"); early.appCopies("Selected text", at: 3)
+        let earlySession = CopySession(early)
+        var earlyCleanup: CancelCleanup?
+        early.events[5] = { earlyCleanup = earlySession.cancel() }
+        expect(driveCapture(early, session: earlySession) == nil, "cancel before the first poll delivers no result")
+        expect(earlyCleanup == .restored && early.pasteboard.string(forType: .string) == "before", "a copy that landed before the first poll is cleaned up on cancel")
+        expect(!early.monitoringActive, "cancel switches the monitoring off")
+
+        let earlyWriter = FakeCopyEnvironment()
+        earlyWriter.put("before"); earlyWriter.appCopies("Selected text", at: 3)
+        let earlyWriterSession = CopySession(earlyWriter)
+        var writerCleanup: CancelCleanup?
+        earlyWriter.events[4] = { earlyWriter.put("someone else") }
+        earlyWriter.events[6] = { writerCleanup = earlyWriterSession.cancel() }
+        _ = driveCapture(earlyWriter, session: earlyWriterSession)
+        expect(writerCleanup == .leftUnverified && earlyWriter.pasteboard.string(forType: .string) == "someone else",
+               "two writes before the first poll: ownership unknown, the newer writer stays and a warning is due")
+        expect(writerCleanup?.userMessage != nil, "and the cleanup carries a warning")
+
+        let earlyProtected = FakeCopyEnvironment()
+        earlyProtected.put("before")
+        earlyProtected.copyAt = 3
+        earlyProtected.copy = { [unowned earlyProtected] in
+            earlyProtected.pasteboard.clearContents()
+            let item = NSPasteboardItem()
+            item.setString("made-up-Passw0rd!", forType: .string)
+            earlyProtected.pasteboard.writeObjects([item])
+            earlyProtected.pasteboard.addTypes([ClipboardGuard.concealedType], owner: nil)
+        }
+        let earlyProtectedSession = CopySession(earlyProtected)
+        var protectedCleanup: CancelCleanup?
+        earlyProtected.events[5] = { protectedCleanup = earlyProtectedSession.cancel() }
+        _ = driveCapture(earlyProtected, session: earlyProtectedSession)
+        expect(protectedCleanup == .leftUnverified && earlyProtected.pasteboard.string(forType: .string) == "made-up-Passw0rd!",
+               "a protected entry is never overwritten on cancel")
+
+        let notLanded = FakeCopyEnvironment()
+        notLanded.put("before"); notLanded.appCopies("Selected text", at: 400)
+        let notLandedSession = CopySession(notLanded)
+        var notLandedCleanup: CancelCleanup?
+        notLanded.events[5] = { notLandedCleanup = notLandedSession.cancel() }
+        _ = driveCapture(notLanded, session: notLandedSession)
+        expect(notLandedCleanup == .mayStillArrive && notLandedCleanup?.userMessage != nil && notLanded.pasteboard.string(forType: .string) == "before",
+               "no copy yet: the clipboard is untouched and the user is warned that it may still arrive")
+
+        let beforeCopy = FakeCopyEnvironment()
+        beforeCopy.put("before"); beforeCopy.appCopies("x"); beforeCopy.state = moved(sameField: false)
+        let beforeCopySession = CopySession(beforeCopy)
+        beforeCopySession.start { _ in }
+        expect(beforeCopySession.cancel() == .nothingToClean, "a session that never sent ⌘C has nothing to clean")
+        expect(CancelCleanup.restored.userMessage == nil && CancelCleanup.replacedByOther.userMessage == nil, "a clean restore needs no warning")
+
         // The focus was already wrong when the key press would be sent: no Cmd+C at all
         let wrongField = FakeCopyEnvironment()
         wrongField.put("before"); wrongField.appCopies("x"); wrongField.state = moved(sameField: false)
@@ -818,11 +911,19 @@ struct SecurityPolicyTests {
 
     static func captureNotices() {
         let source = CaptureNotice.source(appName: "Notes")
-        let sent = CaptureNotice.requestLine(source: source, sentTo: "Gemini", failed: false)
-        expect(sent.contains("Sent to Gemini") && sent.contains("can't recall"), "banner says sent only with a provider")
-        let notSent = CaptureNotice.requestLine(source: source, sentTo: nil, failed: true)
-        expect(notSent.hasSuffix("Not sent") && !notSent.contains("Sent to"), "a failed start says not sent")
-        expect(CaptureNotice.requestLine(source: source, sentTo: nil, failed: false).contains("Not sent yet"), "before the request it says not sent yet")
+        func line(_ provider: String?, reply: Bool = false, error: Bool = false) -> String {
+            CaptureNotice.requestLine(source: source, state: CaptureNotice.state(sentTo: provider, hasReply: reply, hasError: error))
+        }
+        let started = line("Gemini")
+        expect(started.contains("started") && !started.contains("received") && !started.contains("Sent to") && started.contains("can't recall"),
+               "a started request is not called sent or received")
+        expect(line("Gemini", reply: true).contains("received the text"), "a reply means the provider got the text")
+        expect(line("Gemini", reply: true, error: true).contains("received the text"), "an error after a reply still means it was received")
+        let preflight = line(nil, error: true)
+        expect(preflight.hasSuffix("Not sent") && !preflight.contains("started"), "a failure before sending (no key, Keychain) says not sent")
+        expect(line(nil).contains("Not sent yet"), "before the request it says not sent yet")
+        let late = line("Gemini", error: true)
+        expect(late.contains("delivery unknown") && !late.contains("Not sent") && !late.contains("received"), "an error after the request started says delivery unknown")
         expect(source.contains("source not verified") && !source.lowercased().contains("verified by"), "source line makes no provenance claim")
         expect(CaptureNotice.noChange.contains("late copy") && CaptureNotice.noChange.contains("nothing was sent"), "no-change notice warns about late clipboard writes")
         expect(CopyUncertainty.focusUnavailable.userMessage.contains("Nothing was sent"), "unavailable focus says nothing was sent")

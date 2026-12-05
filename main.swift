@@ -180,6 +180,8 @@ final class ShortcutController {
     private weak var presenter: ShortcutPresenter?
     private var session: CopySession?
     private(set) var lastOutcome: Outcome?
+    private(set) var lastCancelCleanup: CancelCleanup?
+    private var anchor = NSRect.zero
     var isCapturing: Bool { session?.isActive ?? false }
 
     init(viewModel: PopoverViewModel, presenter: ShortcutPresenter) {
@@ -190,6 +192,8 @@ final class ShortcutController {
     func beginCopy(env: CopyEnvironment, mode: ActionTriggerMode, appName: String, anchor: NSRect, isTrusted: Bool) {
         session?.cancel()
         lastOutcome = nil
+        lastCancelCleanup = nil
+        self.anchor = anchor
         viewModel.resetToEmptyState()
         viewModel.isAccessibilityTrusted = isTrusted
         viewModel.activeTriggerMode = mode
@@ -206,8 +210,12 @@ final class ShortcutController {
     @discardableResult
     func cancelCapture() -> Bool {
         guard let session, session.isActive else { return false }
-        session.cancel()
+        let cleanup = session.cancel()
         self.session = nil
+        lastCancelCleanup = cleanup
+        if let message = cleanup.userMessage {
+            presenter?.showWarning(message, near: anchor)
+        }
         return true
     }
 
@@ -230,6 +238,8 @@ final class ShortcutController {
             openManual(notice: CaptureNotice.noChange, anchor: anchor)
         case .uncertain(.focusUnavailable):
             openManual(notice: CopyUncertainty.focusUnavailable.userMessage, anchor: anchor)
+        case .uncertain(.focusMonitoringUnavailable):
+            openManual(notice: CopyUncertainty.focusMonitoringUnavailable.userMessage, anchor: anchor)
         case .uncertain(let reason):
             lastOutcome = .warning(reason.userMessage)
             presenter?.showWarning(reason.userMessage, near: anchor)
@@ -1026,6 +1036,48 @@ extension AppDelegate: ShortcutPresenter {
     }
 }
 
+/// Counts focus and front-app change events of one app as the system delivers them, so a swap that starts and ends
+/// between two samples is still noticed. It observes only; it cannot say what had focus at the instant of the copy.
+final class FocusEventMonitor {
+    private(set) var count = 0
+    private var observer: AXObserver?
+    private var activation: NSObjectProtocol?
+
+    /// False when the app cannot be observed (no Accessibility trust, no focus-change notification support).
+    func start(pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let callback: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            Unmanaged<FocusEventMonitor>.fromOpaque(refcon).takeUnretainedValue().count += 1
+        }
+        var created: AXObserver?
+        guard AXObserverCreate(pid, callback, &created) == .success, let created else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let focusResult = AXObserverAddNotification(created, app, kAXFocusedUIElementChangedNotification as CFString, refcon)
+        guard focusResult == .success || focusResult == .notificationAlreadyRegistered else { return false }
+        // Best effort: not every app reports window focus separately
+        _ = AXObserverAddNotification(created, app, kAXFocusedWindowChangedNotification as CFString, refcon)
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+        observer = created
+        activation = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.count += 1 }
+        return true
+    }
+
+    func stop() {
+        if let observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+        observer = nil
+        if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
+        activation = nil
+    }
+
+    deinit { stop() }
+}
+
 /// The real keyboard, front app and Accessibility behind `CopySession`.
 final class LiveCopyEnvironment: CopyEnvironment {
     let pasteboard = NSPasteboard.general
@@ -1041,6 +1093,22 @@ final class LiveCopyEnvironment: CopyEnvironment {
     }
 
     var hasOriginalFocus: Bool { focusedElement != nil }
+
+    private var monitor: FocusEventMonitor?
+    var focusEventCount: Int { monitor?.count ?? 0 }
+
+    func beginFocusMonitoring() -> Bool {
+        guard let originalPID else { return false }
+        let started = FocusEventMonitor()
+        guard started.start(pid: originalPID) else { return false }
+        monitor = started
+        return true
+    }
+
+    func endFocusMonitoring() {
+        monitor?.stop()
+        monitor = nil
+    }
 
     func target() -> TargetState {
         // Same field only when both reads succeeded and are the identical element; a missing read is "not the same"
@@ -1109,8 +1177,11 @@ class PopoverViewModel: NSObject, ObservableObject, URLSessionDataDelegate {
         guard !selectionSourceNote.isEmpty else { return "" }
         return CaptureNotice.requestLine(
             source: selectionSourceNote,
-            sentTo: requestSentTo?.displayName,
-            failed: !errorMessage.isEmpty || !polishErrorMessage.isEmpty
+            state: CaptureNotice.state(
+                sentTo: requestSentTo?.displayName,
+                hasReply: !outputText.isEmpty || !polishedOutputText.isEmpty,
+                hasError: !errorMessage.isEmpty || !polishErrorMessage.isEmpty
+            )
         )
     }
     var copiesPolishResultAutomatically: Bool = true

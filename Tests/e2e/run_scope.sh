@@ -6,12 +6,22 @@ ROOT="$(cd "${HERE}/../.." && pwd)"
 OUT="$(mktemp -d)"
 PORT=18775
 SERVER=
+# A command-line binary's preference domain is its file name. Unique per-run names mean this run only ever
+# creates, and then deletes, its own domains; the fixed names glossa-qa-errors and glossa-qa-reopen are never touched.
+RUN_ID="$$-$(date +%s)"
+ERRORS_BIN="glossa-qa-errors-${RUN_ID}"
+REOPEN_BIN="glossa-qa-reopen-${RUN_ID}"
 cleanup() {
     [ -n "${SERVER}" ] && kill "${SERVER}" 2>/dev/null || true
-    for d in glossa-qa-errors glossa-qa-reopen; do defaults delete "$d" >/dev/null 2>&1 || true; done
+    for d in "${ERRORS_BIN}" "${REOPEN_BIN}"; do
+        # Only this run's own unique names; defaults cannot delete the empty file the system creates for a domain without keys
+        case "$d" in glossa-qa-errors-?*|glossa-qa-reopen-?*) defaults delete "$d" >/dev/null 2>&1 || true; rm -f "$HOME/Library/Preferences/$d.plist" ;; esac
+    done
     rm -rf "${OUT}"
 }
 trap cleanup EXIT
+
+"${HERE}/../assert_no_keychain_access.sh" sources
 
 "${HERE}/prepare.sh" "${ROOT}" "${OUT}/src" yes
 sed "s/127.0.0.1:18765/127.0.0.1:${PORT}/" "${HERE}/ErrorCodeQA.swift" > "${OUT}/ErrorCodeQA.swift"
@@ -20,10 +30,10 @@ SERVER=$!
 sleep 1
 kill -0 "${SERVER}" # fails if the port is taken
 
-swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${OUT}/ErrorCodeQA.swift" -o "${OUT}/glossa-qa-errors"
-"${HERE}/../assert_no_keychain_access.sh" binary "${OUT}/glossa-qa-errors"
+swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${OUT}/ErrorCodeQA.swift" -o "${OUT}/${ERRORS_BIN}"
+"${HERE}/../assert_no_keychain_access.sh" binary "${OUT}/${ERRORS_BIN}"
 status=0
-"${OUT}/glossa-qa-errors" 2>"${OUT}/app.log" || status=1
+"${OUT}/${ERRORS_BIN}" 2>"${OUT}/app.log" || status=1
 grep '\[Glossa\]' "${OUT}/app.log" | sed 's/.*\[Glossa\]/LOG [Glossa]/' | sort | uniq -c
 if grep '\[Glossa\]' "${OUT}/app.log" | grep -E 'PRIVATE-USER-TEXT|wxyz|exceeded your'; then echo "FAIL: provider text reached the log"; status=1; fi
 grep -A1 '^HIT echo' "${OUT}/server.log" | grep -q '"model": *"gemini-3.5-flash-lite"' \
@@ -48,7 +58,7 @@ for old, new in [
     s = s.replace(old, new)
 p.write_text(s)
 PY
-swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${HERE}/ReopenQA.swift" -o "${OUT}/glossa-qa-reopen"
-"${HERE}/../assert_no_keychain_access.sh" binary "${OUT}/glossa-qa-reopen"
-"${OUT}/glossa-qa-reopen" 2>>"${OUT}/app.log" || status=1
+swiftc -parse-as-library -suppress-warnings -D GLOSSA_NO_SYSTEM_KEYCHAIN "${OUT}"/src/*.swift "${HERE}/ReopenQA.swift" -o "${OUT}/${REOPEN_BIN}"
+"${HERE}/../assert_no_keychain_access.sh" binary "${OUT}/${REOPEN_BIN}"
+"${OUT}/${REOPEN_BIN}" 2>>"${OUT}/app.log" || status=1
 exit "${status}"
